@@ -13,8 +13,8 @@ pub(crate) struct Table {
     /// The name as SQL needs it, with the schema.
     pub(crate) sql: String,
     pub(crate) comment: Option<String>,
-    /// The name of the primary key column.
-    pub(crate) key: String,
+    /// The names of the primary key columns.
+    pub(crate) key: Vec<String>,
     pub(crate) columns: Vec<Column>,
     pub(crate) constraints: Vec<Constraint>,
     /// Whether other rows can stop a row from being deleted.
@@ -38,6 +38,8 @@ pub(crate) struct Column {
     pub(crate) nullable: bool,
     /// The default as SQL.
     pub(crate) default: Option<String>,
+    /// Whether an index finds the rows with a value of this column.
+    pub(crate) indexed: bool,
     /// Whether only the database sets it.
     pub(crate) read_only: bool,
     pub(crate) comment: Option<String>,
@@ -65,6 +67,13 @@ pub(crate) enum Kind {
     Jsonb,
     Enum(EnumType),
     Array(Box<Kind>),
+}
+
+impl Kind {
+    /// Whether a value fits into a URL.
+    pub(crate) fn is_simple(&self) -> bool {
+        !matches!(self, Self::Array(_) | Self::Json | Self::Jsonb)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,20 +169,24 @@ pub(crate) async fn table(
         .collect::<Result<Vec<_>, _>>()?;
     let mut constraints = unique_indexes(db, oid).await?;
     let key = match constraints.iter().find(|(_, primary)| *primary) {
-        Some((key, _)) if key.columns.len() == 1 => key.columns[0].clone(),
-        _ => return Err(Error::NoKey(sql)),
+        Some((key, _)) => key.columns.clone(),
+        None => return Err(Error::NoKey(sql)),
     };
-    if hidden.contains(&key) {
+    if let Some(key) = key.iter().find(|key| hidden.contains(key)) {
         return Err(Error::HiddenKey(format!("{full_name}.{key}")));
     }
-    let simple = |column: &Column| {
-        column.name != key || !matches!(column.kind, Kind::Array(_) | Kind::Json | Kind::Jsonb)
-    };
-    if !columns.iter().all(simple) {
+    if columns
+        .iter()
+        .any(|c| key.contains(&c.name) && !c.kind.is_simple())
+    {
         return Err(Error::NoKey(sql));
     }
     let mut constraints: Vec<Constraint> = constraints.drain(..).map(|(index, _)| index).collect();
     constraints.extend(other_constraints(db, oid, &mut columns).await?);
+    let indexed = indexed_columns(db, oid).await?;
+    for column in &mut columns {
+        column.indexed = indexed.contains(&column.name);
+    }
 
     let (delete_blocked, update_blocked): (bool, Vec<String>) = sqlx::query_as(
         "WITH RECURSIVE deleted(oid) AS (
@@ -290,6 +303,7 @@ fn column(row: RawColumn, table: &str) -> Result<Column, Error> {
         sql: row.sql,
         cast,
         nullable: !row.not_null,
+        indexed: false,
         default,
         comment: row.comment,
         min: None,
@@ -367,6 +381,22 @@ async fn unique_indexes(
             (index, primary)
         })
         .collect())
+}
+
+/// The columns that come first in an index of all rows.
+async fn indexed_columns(db: &mut PgConnection, oid: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT a.attname::text
+        FROM pg_index i
+        JOIN pg_class c ON c.oid = i.indexrelid
+        JOIN pg_am m ON m.oid = c.relam
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+        WHERE i.indrelid = $1::int8::oid AND i.indisvalid AND i.indpred IS NULL
+            AND m.amname IN ('btree', 'hash')",
+    )
+    .bind(oid)
+    .fetch_all(db)
+    .await
 }
 
 /// The foreign keys and checks. A simple check becomes a limit of its column instead.

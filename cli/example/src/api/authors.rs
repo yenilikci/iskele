@@ -29,6 +29,9 @@ pub(crate) struct AuthorPage {
     /// How many rows to return at most. The default is 50.
     #[validate(range(min = 1, max = 100))]
     limit: Option<i64>,
+    /// Return only rows with this `name`.
+    #[validate(does_not_contain(pattern = "\0"))]
+    name: Option<String>,
 }
 
 /// The body of `POST /authors`.
@@ -54,12 +57,14 @@ async fn list_authors(
     let authors = sqlx::query_as(
         "SELECT id, name, created_at
 FROM public.authors
-WHERE $1 IS NULL OR id > $1
+WHERE ($1 IS NULL OR id > $1)
+    AND ($3 IS NULL OR name = $3)
 ORDER BY id
 LIMIT $2",
     )
     .bind(page.after)
     .bind(page.limit.unwrap_or(50))
+    .bind(page.name)
     .fetch_all(&pool)
     .await?;
     Ok(Json(authors))

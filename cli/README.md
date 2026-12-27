@@ -30,6 +30,8 @@ To add routes of your own, use `api::router().merge(my_routes)`. After a change 
 |---|---|
 | `varchar(200)`, `CHECK (stars BETWEEN 1 AND 5)`, `CHECK (length(title) > 0)` | validation rules, also in the document |
 | any other `CHECK` | 422, with the name of the rule as the code |
+| primary key | the path: `/books/{id}`, or `/loans/{book_id}/{reader}` if it has two columns |
+| index | a filter of the list for its first column, such as `/loans?reader=Ada` |
 | unique index | 409, such as `title_taken` |
 | foreign key | 422, such as `author_id_unknown`; 409 `in_use` when you delete a row that others refer to |
 | default | the field is optional |
@@ -54,7 +56,8 @@ Each endpoint documents only the errors that its own columns can cause.
 
 ## Limits
 
-- A table needs a primary key of one column.
+- A table needs a primary key, without arrays or JSON.
+- A list is always in the order of the primary key, and a filter only finds equal values.
 - Not supported yet: `bytea`, domains, ranges, and arrays of enums. Leave such a column out with `--hide`.
 - Views and partitioned tables are not supported.
 - A `numeric` value can have at most 28 digits, because of `rust_decimal`.

@@ -149,7 +149,7 @@ fn row_name(table: &Table) -> String {
 
 /// The columns that a client can set in a new row.
 fn inputs(table: &Table) -> impl Iterator<Item = &Column> {
-    let generated_key = |column: &Column| column.name == table.key && column.default.is_some();
+    let generated_key = |column: &Column| table.key == [&*column.name] && column.default.is_some();
     table
         .columns
         .iter()
@@ -158,7 +158,20 @@ fn inputs(table: &Table) -> impl Iterator<Item = &Column> {
 
 /// The columns that a client can change.
 fn changes(table: &Table) -> impl Iterator<Item = &Column> {
-    inputs(table).filter(|column| column.name != table.key)
+    inputs(table).filter(|column| !table.key.contains(&column.name))
+}
+
+/// The columns that a list can be filtered by. Without an index, a filter
+/// would let every client make the database read the whole table.
+fn filters(table: &Table) -> impl Iterator<Item = &Column> {
+    table.columns.iter().filter(|column| {
+        column.indexed
+            && column.kind.is_simple()
+            && table.key != [&*column.name]
+            // These are the other parameters of the list.
+            && column.name != "limit"
+            && !column.name.starts_with("after")
+    })
 }
 
 /// The names that the code of one table uses.
@@ -223,14 +236,14 @@ fn routes(out: &mut String, table: &Table, names: &Names, can_create: bool, can_
     } else {
         String::new()
     };
-    let key = snake(&table.key);
+    let key = key_path(table);
     line!(out, "/// The routes of the table `{}`.", table.name);
     line!(out, "pub(super) fn router() -> Router<PgPool> {{");
     line!(out, "Router::new()");
     line!(out, ".route(\"/{many}\", get(list_{many}){create})");
     line!(
         out,
-        ".route(\"/{many}/{{{key}}}\", get(get_{one}){update}.delete(delete_{one}))"
+        ".route(\"/{many}/{key}\", get(get_{one}){update}.delete(delete_{one}))"
     );
     line!(out, "}}");
 }
@@ -266,27 +279,54 @@ fn row(out: &mut String, table: &Table, names: &Names) {
 
 fn page(out: &mut String, table: &Table, names: &Names) {
     let Names { row, one, .. } = names;
-    let key = key_column(table);
     line!(out);
     line!(out, "/// Which part of the list to return.");
     line!(out, "#[derive(Debug, Deserialize, JsonSchema, Validate)]");
     line!(out, "pub(crate) struct {row}Page {{");
-    line!(
-        out,
-        "/// The `{}` of the last {one} that you have. Left out, the list starts at the beginning.",
-        table.key
-    );
-    if key.is_some_and(|key| key.kind == Kind::Text) {
-        line!(out, "#[validate(does_not_contain(pattern = \"\\0\"))]");
+    for (name, column) in cursor(table) {
+        line!(
+            out,
+            "/// The `{}` of the last {one} that you have. Left out, the list starts at the beginning.",
+            column.name
+        );
+        if table.key.len() > 1 {
+            line!(out, "/// Send all the `after` parameters or none.");
+        }
+        query_field(out, &name, column);
     }
-    line!(out, "after: Option<{}>,", key_type(table));
     line!(
         out,
         "/// How many rows to return at most. The default is 50."
     );
     line!(out, "#[validate(range(min = 1, max = 100))]");
     line!(out, "limit: Option<i64>,");
+    for column in filters(table) {
+        line!(out, "/// Return only rows with this `{}`.", column.name);
+        query_field(out, &column.name, column);
+    }
     line!(out, "}}");
+}
+
+/// The parameters that say where the part begins, and their columns.
+fn cursor(table: &Table) -> Vec<(String, &Column)> {
+    match key_columns(table).as_slice() {
+        [key] => vec![("after".to_owned(), *key)],
+        keys => keys
+            .iter()
+            .map(|key| (format!("after_{}", key.name), *key))
+            .collect(),
+    }
+}
+
+fn query_field(out: &mut String, name: &str, column: &Column) {
+    let field = snake(name);
+    if field != name {
+        line!(out, "#[serde(rename = {name:?})]");
+    }
+    if column.kind == Kind::Text {
+        line!(out, "#[validate(does_not_contain(pattern = \"\\0\"))]");
+    }
+    line!(out, "{field}: Option<{}>,", rust_type(&column.kind));
 }
 
 fn new_row(out: &mut String, table: &Table, names: &Names) {
@@ -318,9 +358,9 @@ fn changed_row(out: &mut String, table: &Table, names: &Names) {
     line!(out);
     line!(
         out,
-        "/// The body of `PATCH /{}/{{{}}}`. A field that is left out keeps its value.",
+        "/// The body of `PATCH /{}/{}`. A field that is left out keeps its value.",
         names.many,
-        snake(&table.key)
+        key_path(table)
     );
     line!(
         out,
@@ -381,12 +421,37 @@ fn input_attributes(out: &mut String, column: &Column) {
 
 fn list_handler(out: &mut String, table: &Table, names: &Names, options: &Options) {
     let Names { row, many, .. } = names;
-    let key = key_sql(table);
+    let cursor = cursor(table);
+    let start = match key_columns(table).as_slice() {
+        [key] => format!("$1 IS NULL OR {} > {}", key.sql, parameter(1, key)),
+        keys => {
+            let nothing: Vec<_> = (1..=keys.len()).map(|n| format!("${n} IS NULL")).collect();
+            let last: Vec<_> = (1..).zip(keys).map(|(n, key)| parameter(n, key)).collect();
+            format!(
+                "{} OR ({}) > ({})",
+                nothing.join(" AND "),
+                key_list(table),
+                last.join(", "),
+            )
+        }
+    };
+    let limit = cursor.len() + 1;
+    let mut conditions = vec![format!("({start})")];
+    let mut binds = String::new();
+    for (index, column) in (limit + 1..).zip(filters(table)) {
+        conditions.push(format!(
+            "(${index} IS NULL OR {} = {})",
+            column.sql,
+            parameter(index, column),
+        ));
+        line!(binds, ".bind(page.{})", snake(&column.name));
+    }
     let sql = format!(
-        "SELECT {}\nFROM {}\nWHERE $1 IS NULL OR {key} > {}\nORDER BY {key}\nLIMIT $2",
+        "SELECT {}\nFROM {}\nWHERE {}\nORDER BY {}\nLIMIT ${limit}",
         selected(table),
         table.sql,
-        key_parameter(table),
+        conditions.join("\n    AND "),
+        key_list(table),
     );
     line!(out);
     line!(out, "async fn list_{many}(");
@@ -395,8 +460,11 @@ fn list_handler(out: &mut String, table: &Table, names: &Names, options: &Option
     line!(out, "Query(page): Query<{row}Page>,");
     line!(out, ") -> Result<Json<Vec<{row}>>, super::ListError> {{");
     line!(out, "let {many} = sqlx::query_as({})", literal(&sql));
-    line!(out, ".bind(page.after)");
+    for (name, _) in &cursor {
+        line!(out, ".bind(page.{})", snake(name));
+    }
     line!(out, ".bind(page.limit.unwrap_or(50))");
+    out.push_str(&binds);
     line!(out, ".fetch_all(&pool).await?;");
     line!(out, "Ok(Json({many}))");
     line!(out, "}}");
@@ -440,11 +508,10 @@ fn create_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
 fn get_handler(out: &mut String, table: &Table, names: &Names, options: &Options) {
     let Names { row, one, .. } = names;
     let sql = format!(
-        "SELECT {}\nFROM {}\nWHERE {} = {}",
+        "SELECT {}\nFROM {}\nWHERE {}",
         selected(table),
         table.sql,
-        key_sql(table),
-        key_parameter(table),
+        has_key(table),
     );
     line!(out);
     line!(out, "async fn get_{one}(");
@@ -453,14 +520,14 @@ fn get_handler(out: &mut String, table: &Table, names: &Names, options: &Options
     line!(out, "Path(id): Path<{}>,", key_type(table));
     line!(out, ") -> Result<Json<{row}>, Get{row}Error> {{");
     line!(out, "let {one} = sqlx::query_as({})", literal(&sql));
-    line!(out, ".bind(id).fetch_one(&pool).await?;");
+    line!(out, "{}.fetch_one(&pool).await?;", bind_key(table));
     line!(out, "Ok(Json({one}))");
     line!(out, "}}");
 }
 
 fn update_handler(out: &mut String, table: &Table, names: &Names, options: &Options) {
     let Names { row, one, .. } = names;
-    let mut index = 1;
+    let mut index = table.key.len();
     let mut sets = Vec::new();
     let mut binds = String::new();
     for column in changes(table) {
@@ -486,11 +553,10 @@ fn update_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
         }
     }
     let sql = format!(
-        "UPDATE {}\nSET {}\nWHERE {} = {}\nRETURNING {}",
+        "UPDATE {}\nSET {}\nWHERE {}\nRETURNING {}",
         table.sql,
         sets.join(",\n    "),
-        key_sql(table),
-        key_parameter(table),
+        has_key(table),
         selected(table),
     );
     line!(out);
@@ -501,7 +567,7 @@ fn update_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
     line!(out, "Json(changes): Json<{row}Changes>,");
     line!(out, ") -> Result<Json<{row}>, Update{row}Error> {{");
     line!(out, "let {one} = sqlx::query_as({})", literal(&sql));
-    line!(out, ".bind(id)");
+    line!(out, "{}", bind_key(table));
     out.push_str(&binds);
     line!(out, ".fetch_one(&pool).await?;");
     line!(out, "Ok(Json({one}))");
@@ -516,10 +582,9 @@ fn delete_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
         "Get"
     };
     let sql = format!(
-        "DELETE FROM {} WHERE {} = {} RETURNING 1",
+        "DELETE FROM {} WHERE {} RETURNING 1",
         table.sql,
-        key_sql(table),
-        key_parameter(table),
+        has_key(table),
     );
     line!(out);
     line!(out, "async fn delete_{one}(");
@@ -529,8 +594,9 @@ fn delete_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
     line!(out, ") -> Result<NoContent, {error}{row}Error> {{");
     line!(
         out,
-        "sqlx::query({}).bind(id).fetch_one(&pool).await?;",
-        literal(&sql)
+        "sqlx::query({}){}.fetch_one(&pool).await?;",
+        literal(&sql),
+        bind_key(table)
     );
     line!(out, "Ok(NoContent)");
     line!(out, "}}");
@@ -582,8 +648,8 @@ impl Failure {
         Self::new(
             404,
             format!("{one}_not_found"),
-            format!("No {one} has this `{}`.", table.key),
-            format!("no {one} has this {}", table.key),
+            format!("No {one} has this `{}`.", table.key.join("`, `")),
+            format!("no {one} has this {}", table.key.join(", ")),
             Cause::NoRow,
         )
     }
@@ -780,7 +846,7 @@ fn error_enum(out: &mut String, table: &Table, name: &str, mut failures: Vec<Fai
         .any(|f| matches!(f.cause, Cause::InvalidValue));
     if let Some(no_row) = no_row
         && !refused
-        && key_column(table).is_some_and(|key| key.kind == Kind::Text)
+        && key_columns(table).iter().any(|key| key.kind == Kind::Text)
     {
         line!(
             arms,
@@ -869,21 +935,56 @@ fn wrapped<'a>(items: impl IntoIterator<Item = &'a str>) -> String {
     out
 }
 
-fn key_column(table: &Table) -> Option<&Column> {
-    table.columns.iter().find(|column| column.name == table.key)
+fn key_columns(table: &Table) -> Vec<&Column> {
+    let find = |name: &String| table.columns.iter().find(|column| column.name == *name);
+    table.key.iter().filter_map(find).collect()
 }
 
-fn key_sql(table: &Table) -> &str {
-    key_column(table).map_or("", |key| key.sql.as_str())
+/// The key columns as SQL.
+fn key_list(table: &Table) -> String {
+    let columns: Vec<_> = key_columns(table).iter().map(|key| &*key.sql).collect();
+    columns.join(", ")
 }
 
-/// The key as the first parameter.
-fn key_parameter(table: &Table) -> String {
-    key_column(table).map_or_else(String::new, |key| parameter(1, key))
+/// The condition for one row. The key is in the first parameters.
+fn has_key(table: &Table) -> String {
+    let conditions: Vec<_> = (1..)
+        .zip(key_columns(table))
+        .map(|(index, key)| format!("{} = {}", key.sql, parameter(index, key)))
+        .collect();
+    conditions.join(" AND ")
 }
 
+/// The key in the path of a route, such as `{id}`.
+fn key_path(table: &Table) -> String {
+    let parameters: Vec<_> = table
+        .key
+        .iter()
+        .map(|k| format!("{{{}}}", snake(k)))
+        .collect();
+    parameters.join("/")
+}
+
+/// The type of the key in a handler, where it is called `id`.
 fn key_type(table: &Table) -> String {
-    key_column(table).map_or_else(String::new, |key| rust_type(&key.kind))
+    let types: Vec<_> = key_columns(table)
+        .iter()
+        .map(|key| rust_type(&key.kind))
+        .collect();
+    match types.as_slice() {
+        [single] => single.clone(),
+        several => format!("({})", several.join(", ")),
+    }
+}
+
+fn bind_key(table: &Table) -> String {
+    match table.key.len() {
+        1 => ".bind(id)".to_owned(),
+        count => {
+            let binds: Vec<_> = (0..count).map(|n| format!(".bind(id.{n})")).collect();
+            binds.concat()
+        }
+    }
 }
 
 fn rust_type(kind: &Kind) -> String {

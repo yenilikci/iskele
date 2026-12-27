@@ -39,7 +39,7 @@ fn the_example_is_what_the_program_writes() {
     let (folder, output) = generate("example", command).unwrap();
     assert!(output.status.success(), "{}", error(&output));
 
-    for file in ["mod.rs", "authors.rs", "books.rs"] {
+    for file in ["mod.rs", "authors.rs", "books.rs", "loans.rs"] {
         let written = fs::read_to_string(folder.join("src/api").join(file)).unwrap();
         let committed = fs::read_to_string(example.join(file)).unwrap();
         assert_eq!(written, committed, "run the command in mod.rs again");
@@ -50,7 +50,7 @@ fn the_example_is_what_the_program_writes() {
 #[ignore = "needs a database, see scripts/check.sh"]
 fn the_user_decides_what_is_published() {
     let (folder, output) = generate("nothing", "").unwrap();
-    assert!(error(&output).contains("authors, books"));
+    assert!(error(&output).contains("authors, books, loans"));
 
     let secret = error(&run(&folder, "--table authors").unwrap());
     assert!(secret.contains("--hide authors.password_hash"), "{secret}");

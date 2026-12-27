@@ -24,3 +24,12 @@ CREATE TABLE books (
     CONSTRAINT sale_below_price CHECK (sale_price < price)
 );
 COMMENT ON COLUMN books.stars IS 'What the readers think of it.';
+
+CREATE TABLE loans (
+    book_id uuid REFERENCES books ON DELETE CASCADE,
+    reader varchar(50) CHECK (length(reader) > 0),
+    due date NOT NULL,
+    note varchar(100),
+    PRIMARY KEY (book_id, reader)
+);
+CREATE INDEX ON loans (reader);

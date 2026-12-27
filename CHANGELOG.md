@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## iskele-cli 0.2.0 - 2026-12-27
+
+### Added
+
+- Tables whose primary key has several columns.
+- Filters in lists, such as `/loans?reader=Ada`, for every column that comes first in an index.
+
+## [0.1.3] - 2026-12-27
+
 ### Fixed
 
 - `Json` no longer accepts an array for a struct inside of the body either. The exceptions are `#[serde(flatten)]`, untagged and tagged enums.

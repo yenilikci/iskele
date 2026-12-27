@@ -38,6 +38,8 @@ pub(crate) struct BookPage {
     /// How many rows to return at most. The default is 50.
     #[validate(range(min = 1, max = 100))]
     limit: Option<i64>,
+    /// Return only rows with this `author_id`.
+    author_id: Option<i64>,
 }
 
 /// The body of `POST /books`.
@@ -90,12 +92,14 @@ async fn list_books(
         "SELECT id, author_id, title, genre, stars, price, sale_price, published, tags,
     details, created_at
 FROM public.books
-WHERE $1 IS NULL OR id > $1
+WHERE ($1 IS NULL OR id > $1)
+    AND ($3 IS NULL OR author_id = $3)
 ORDER BY id
 LIMIT $2",
     )
     .bind(page.after)
     .bind(page.limit.unwrap_or(50))
+    .bind(page.author_id)
     .fetch_all(&pool)
     .await?;
     Ok(Json(books))

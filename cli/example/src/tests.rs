@@ -12,6 +12,7 @@ use tower::ServiceExt;
 /// Method, path, status and code.
 type Failure = (String, String, u16, String);
 
+const LOAN: &str = "/loans/{book_id}/{reader}";
 const NOWHERE: &str = "00000000-0000-0000-0000-000000000000";
 
 async fn pool() -> PgPool {
@@ -72,9 +73,13 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
     second["title"] = json!("More notes");
     assert_eq!(send(&app, "POST", "/books", second).await.0, 201);
 
+    let loan = json!({ "book_id": notes["id"], "reader": "Ada", "due": "2030-01-01" });
+    assert_eq!(send(&app, "POST", "/loans", loan.clone()).await.0, 201);
+
     // Every endpoint fails in these ways.
     let author_uri = format!("/authors/{}", ada["id"]);
     let book_uri = format!("/books/{}", notes["id"].as_str().unwrap());
+    let loan_uri = format!("/loans/{}/Ada", notes["id"].as_str().unwrap());
     for (method, route, uri) in [
         ("GET", "/authors", "/authors"),
         ("POST", "/authors", "/authors"),
@@ -86,38 +91,14 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
         ("GET", "/books/{id}", &book_uri),
         ("PATCH", "/books/{id}", &book_uri),
         ("DELETE", "/books/{id}", &book_uri),
+        ("GET", "/loans", "/loans"),
+        ("POST", "/loans", "/loans"),
+        ("GET", LOAN, &loan_uri),
+        ("PATCH", LOAN, &loan_uri),
+        ("DELETE", LOAN, &loan_uri),
     ] {
-        let request = || Request::builder().method(method).uri(uri);
-        let token = || request().header("authorization", "Bearer demo");
-        let no_token = request().body(Body::empty()).unwrap();
-        fail(method, route, answer(&app, no_token).await);
-        let mut valid = book.clone();
-        valid["name"] = json!("Ada");
-        fail(method, route, send(&broken, method, uri, valid).await);
-
-        if matches!(method, "POST" | "PATCH") {
-            let no_type = token().body(Body::empty()).unwrap();
-            fail(method, route, answer(&app, no_type).await);
-            let not_json = token().header("content-type", "application/json");
-            let not_json = not_json.body(Body::from("{")).unwrap();
-            fail(method, route, answer(&app, not_json).await);
-            let long = json!({ "name": "x".repeat(3_000_000) });
-            fail(method, route, send(&app, method, uri, long).await);
-            let wrong_type = json!({ "name": 1, "title": 1 });
-            fail(method, route, send(&app, method, uri, wrong_type).await);
-            let mut too_short = book.clone();
-            too_short["name"] = json!("");
-            too_short["title"] = json!("");
-            fail(method, route, send(&app, method, uri, too_short).await);
-        }
-        if route.ends_with("{id}") {
-            let bad = format!("{}/x", route.trim_end_matches("/{id}"));
-            fail(method, route, send(&app, method, &bad, json!({})).await);
-        } else if method == "GET" {
-            for query in ["limit=x", "limit=0"] {
-                let uri = format!("{uri}?{query}");
-                fail(method, route, send(&app, method, &uri, json!({})).await);
-            }
+        for answer in usual_failures(&app, &broken, method, route, uri).await {
+            fail(method, route, answer);
         }
     }
 
@@ -126,7 +107,21 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
         fail(method, "/authors/{id}", answer);
         let answer = send(&app, method, &format!("/books/{NOWHERE}"), json!({})).await;
         fail(method, "/books/{id}", answer);
+        let answer = send(&app, method, &format!("{loan_uri}x"), json!({})).await;
+        fail(method, LOAN, answer);
     }
+
+    for (field, value) in [
+        ("due", json!("2030-01-01")), // the loan as it is, so the key is taken
+        ("book_id", json!(NOWHERE)),
+        ("reader", json!("\0")),
+    ] {
+        let mut body = loan.clone();
+        body[field] = value;
+        fail("POST", "/loans", send(&app, "POST", "/loans", body).await);
+    }
+    let answer = send(&app, "PATCH", &loan_uri, json!({ "note": "\0" })).await;
+    fail("PATCH", LOAN, answer);
 
     let bob = author(&app).await;
     let bob_uri = format!("/authors/{}", bob["id"]);
@@ -158,6 +153,54 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
     let documented = documented(&document);
     assert_eq!(documented, seen);
     assert!(documented.len() > 50);
+}
+
+/// How every endpoint fails: without a token, without a database, and so on.
+async fn usual_failures(
+    app: &Router,
+    broken: &Router,
+    method: &str,
+    route: &str,
+    uri: &str,
+) -> Vec<(u16, Value)> {
+    let mut answers = Vec::new();
+    let request = || Request::builder().method(method).uri(uri);
+    let token = || request().header("authorization", "Bearer demo");
+    let no_token = request().body(Body::empty()).unwrap();
+    answers.push(answer(app, no_token).await);
+    let valid = json!({
+        "name": "Ada", "author_id": 1, "title": "Notes", "price": 10,
+        "book_id": NOWHERE, "reader": "Ada", "due": "2030-01-01",
+    });
+    answers.push(send(broken, method, uri, valid.clone()).await);
+
+    if matches!(method, "POST" | "PATCH") {
+        let no_type = token().body(Body::empty()).unwrap();
+        answers.push(answer(app, no_type).await);
+        let not_json = token().header("content-type", "application/json");
+        let not_json = not_json.body(Body::from("{")).unwrap();
+        answers.push(answer(app, not_json).await);
+        let long = json!({ "name": "x".repeat(3_000_000) });
+        answers.push(send(app, method, uri, long).await);
+        let wrong_type = json!({ "name": 1, "title": 1, "due": 1 });
+        answers.push(send(app, method, uri, wrong_type).await);
+        let mut invalid = valid.clone();
+        invalid["name"] = json!("");
+        invalid["title"] = json!("");
+        invalid["note"] = json!("x".repeat(101));
+        answers.push(send(app, method, uri, invalid).await);
+    }
+    if route.ends_with('}') {
+        let bad = route.replace("{reader}", "Ada");
+        let bad = bad.replace("{id}", "x").replace("{book_id}", "x");
+        answers.push(send(app, method, &bad, json!({})).await);
+    } else if method == "GET" {
+        for query in ["limit=x", "limit=0"] {
+            let uri = format!("{uri}?{query}");
+            answers.push(send(app, method, &uri, json!({})).await);
+        }
+    }
+    answers
 }
 
 fn documented(document: &Value) -> BTreeSet<Failure> {
@@ -221,6 +264,57 @@ async fn rows_can_be_created_changed_listed_and_deleted() {
     assert_eq!(send(&app, "DELETE", &uri, json!({})).await.0, 204);
     assert_eq!(send(&app, "GET", &uri, json!({})).await.0, 404);
     assert_eq!(send(&app, "DELETE", &bob_uri, json!({})).await.0, 204);
+}
+
+#[tokio::test]
+#[ignore = "needs a database, see scripts/check.sh"]
+async fn a_list_goes_on_and_has_filters() {
+    let app = crate::app(pool().await).into_router();
+    let ada = author(&app).await;
+    let reader = unique("Bob");
+    let mut books = Vec::new();
+    for title in ["One", "Two", "Three"] {
+        let new = json!({ "author_id": ada["id"], "title": title, "price": 1 });
+        let (_, book) = send(&app, "POST", "/books", new).await;
+        books.push(book["id"].as_str().unwrap().to_owned());
+        for reader in [&reader, "Eve"] {
+            let new = json!({ "book_id": book["id"], "reader": reader, "due": "2030-01-01" });
+            assert_eq!(send(&app, "POST", "/loans", new).await.0, 201);
+        }
+    }
+    books.sort();
+
+    // Only the loans of one reader, two at a time. The key has two columns.
+    let list = format!("/loans?limit=2&reader={}", reader.replace(' ', "%20"));
+    let ids = |loans: &Value| -> Vec<String> {
+        let id = |loan: &Value| loan["book_id"].as_str().unwrap().to_owned();
+        loans.as_array().unwrap().iter().map(id).collect()
+    };
+    let (_, first) = send(&app, "GET", &list, json!({})).await;
+    assert_eq!(ids(&first), books[..2]);
+    let after = format!("{list}&after_book_id={}&after_reader=Zoe", books[1]);
+    let (_, second) = send(&app, "GET", &after, json!({})).await;
+    assert_eq!(ids(&second), books[2..]);
+
+    // Within one book the list goes on after the reader.
+    let after = format!(
+        "/loans?book_id={0}&after_book_id={0}&after_reader=",
+        books[0]
+    );
+    let count = |loans: (u16, Value)| loans.1.as_array().unwrap().len();
+    let loans = send(&app, "GET", &format!("{after}Aaa"), json!({})).await;
+    assert_eq!(count(loans), 2);
+    let loans = send(&app, "GET", &format!("{after}Eve"), json!({})).await;
+    assert_eq!(count(loans), 0);
+
+    // One loan, by both parts of its key.
+    let uri = format!("/loans/{}/Eve", books[0]);
+    let (status, loan) = send(&app, "PATCH", &uri, json!({ "note": "late" })).await;
+    assert_eq!((status, &loan["note"]), (200, &json!("late")));
+    assert_eq!(send(&app, "DELETE", &uri, json!({})).await.0, 204);
+    assert_eq!(send(&app, "GET", &uri, json!({})).await.0, 404);
+    let other = format!("/loans/{}/Eve", books[1]);
+    assert_eq!(send(&app, "GET", &other, json!({})).await.0, 200);
 }
 
 #[tokio::test]

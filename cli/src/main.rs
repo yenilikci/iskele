@@ -70,7 +70,7 @@ enum Error {
     Empty,
     #[error("the database has no ordinary table {0}")]
     NoTable(String),
-    #[error("{0} needs a primary key of one column")]
+    #[error("{0} needs a primary key, and none of its columns can be an array or JSON")]
     NoKey(String),
     #[error(
         "{column} has the type {kind}, which is not supported yet; leave it out with `--hide {column}`"
@@ -78,7 +78,7 @@ enum Error {
     Type { column: String, kind: String },
     #[error("no column is called {0}, so `--hide` or `--show` does nothing")]
     NoColumn(String),
-    #[error("{0} is the primary key, so it cannot be hidden")]
+    #[error("{0} is in the primary key, so it cannot be hidden")]
     HiddenKey(String),
     #[error("{0} looks like a secret; choose `--hide {0}` or `--show {0}`")]
     Secret(String),
