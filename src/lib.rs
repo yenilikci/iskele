@@ -53,6 +53,7 @@ mod extract;
 mod normalize;
 mod problem;
 mod route;
+mod strict;
 
 pub use aide;
 pub use app::App;

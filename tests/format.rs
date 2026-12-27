@@ -191,7 +191,8 @@ async fn validation_errors_use_the_names_of_the_client() {
 async fn an_array_does_not_fill_the_fields_by_position() {
     let as_object = json!({ "newPassword": "a", "repeatPassword": "a" });
     assert_eq!(post_json("/sign-up", &as_object).await.0, 200);
-    for body in ["[\"a\", \"a\", null, []]", " \n[]"] {
+    let nested = json!({ "newPassword": "a", "repeatPassword": "a", "homeAddress": ["12345"] });
+    for body in [json!(["a", "a", null, []]), json!([]), nested] {
         let problem = problem(post_json("/sign-up", &body).await);
         assert_eq!(
             (&problem["status"], &problem["code"]),

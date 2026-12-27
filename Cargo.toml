@@ -51,7 +51,7 @@ axum = { version = "0.8.9", default-features = false, features = ["json", "query
 iskele-macros = { version = "=0.1.2", path = "macros" }
 schemars = { version = "0.9", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = { version = "1.0.157", features = ["raw_value"] }
+serde_json = "1.0.157"
 tokio = { version = "1.55.0", default-features = false, features = ["net", "signal", "rt", "macros"] }
 tower-http = { version = "0.7", default-features = false, features = ["timeout", "trace", "request-id", "catch-panic"] }
 tower-layer = "0.3.3"

@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- `Json` no longer accepts an array for a struct inside of the body either. The exceptions are `#[serde(flatten)]`, untagged and tagged enums.
+
 ## [0.1.2] - 2026-12-27
 
 ### Added
