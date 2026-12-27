@@ -13,6 +13,20 @@ An API kit for [axum](https://github.com/tokio-rs/axum). You write plain handler
 1. **The document lists the errors that the endpoint returns.** They come from the error type of the handler, and from its extractors. An error type that does not say what it becomes does not compile.
 2. **Validation cannot be forgotten.** A JSON body or a query whose type does not implement `Validate` does not compile as input.
 
+## Next to other kits
+
+All of these write an OpenAPI document from Rust code. They differ in where it gets the errors:
+
+| Kit | Runs on | Errors in the document |
+| --- | --- | --- |
+| [`utoipa`](https://docs.rs/utoipa) | axum, actix-web and others | you list them in `responses(...)`, next to the handler. An experimental feature, `auto_into_responses`, takes them from the return type |
+| [`aide`](https://docs.rs/aide) | axum | from the error type, once you implement `OperationOutput` for it |
+| [`poem-openapi`](https://docs.rs/poem-openapi) | poem | from the response enum, by status |
+| [`dropshot`](https://docs.rs/dropshot) | its own server | from the error type, as `4XX` and `5XX` |
+| iskele | axum, with `aide` inside | from the error type and the extractors, by status and `code` |
+
+iskele is new, and the others have far more users. Take `utoipa` if you do not use axum, or if you want to document handlers without changing them.
+
 ## Install
 
 ```sh
@@ -198,6 +212,18 @@ impl From<Error> for SearchError {
     }
 }
 ```
+
+### From `utoipa`
+
+You can move one endpoint at a time, with the `nest` above.
+
+| `utoipa` | iskele |
+| --- | --- |
+| `#[utoipa::path(...)]` on the handler | nothing: the types and the route say it |
+| `ToSchema` | `schemars::JsonSchema` |
+| `IntoParams` | `JsonSchema` and `Validate` on the type in `Query<T>` |
+| `OpenApiRouter` and `routes!` | `Router` and `get`, `post` and so on |
+| `responses((status = 404, ...))` | `#[problem(status = 404, code = "...")]` on the error |
 
 ## From an existing PostgreSQL database
 
