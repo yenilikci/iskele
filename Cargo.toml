@@ -1,0 +1,69 @@
+[workspace]
+members = ["macros"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# Oldest Rust these crates support; scripts/check.sh checks it. validator 0.21
+# needs 1.88. Raise it only when you need a newer feature: the resolver picks
+# dependency versions that support it.
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/yenilikci/iskele"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+allow_attributes_without_reason = "deny"
+# Noisy on small helpers; add #[must_use] where ignoring a result is a bug.
+must_use_candidate = "allow"
+# The structs of aide need the map type of indexmap, which is not a dependency.
+default_trait_access = "allow"
+# axum extractors are async, also when they have nothing to wait for.
+unused_async_trait_impl = "allow"
+
+[package]
+name = "iskele"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "An API kit for axum: every error a handler can return is in its OpenAPI document"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["axum", "api", "openapi", "validation", "rest"]
+categories = ["web-programming::http-server"]
+# Only these files go into the published crate.
+include = ["src/**", "tests/**", "examples/**", "LICENSE-*", "README.md", "CHANGELOG.md"]
+
+[dependencies]
+aide = { version = "0.15.1", default-features = false, features = ["axum", "axum-json", "axum-query", "axum-matched-path", "scalar"] }
+axum = { version = "0.8.9", default-features = false, features = ["json", "query", "http1", "tokio", "matched-path", "tracing"] }
+iskele-macros = { version = "=0.1.0", path = "macros" }
+schemars = { version = "0.9", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", default-features = false, features = ["net", "signal", "rt", "macros"] }
+tower-http = { version = "0.7", default-features = false, features = ["timeout", "trace", "request-id", "catch-panic"] }
+tower-layer = "0.3.3"
+tower-service = "0.3.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "ansi", "env-filter"] }
+validator = { version = "0.21", features = ["derive"] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }

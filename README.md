@@ -1,0 +1,137 @@
+# iskele
+
+[![crates.io](https://img.shields.io/crates/v/iskele.svg)](https://crates.io/crates/iskele)
+[![docs.rs](https://img.shields.io/docsrs/iskele)](https://docs.rs/iskele)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+
+An API kit for [axum](https://github.com/tokio-rs/axum). You write plain handlers, and you get validation, one error format and an OpenAPI document that is right about errors.
+
+*iskele* is Turkish for scaffolding.
+
+## Two promises
+
+1. **The document lists the errors that the endpoint returns.** They come from the error type of the handler, and from its extractors. An error type that does not say what it becomes does not compile.
+2. **Validation cannot be forgotten.** A JSON body or a query whose type does not implement `Validate` does not compile as input.
+
+## Install
+
+```sh
+cargo add iskele validator thiserror
+cargo add schemars@0.9
+cargo add serde --features derive
+cargo add tokio --features macros,rt-multi-thread
+```
+
+## Usage
+
+```rust,no_run
+use iskele::prelude::*;
+
+#[derive(Deserialize, JsonSchema, Validate)]
+struct NewBook {
+    #[validate(length(min = 1, max = 200))]
+    title: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Book {
+    id: u64,
+    title: String,
+}
+
+#[derive(Debug, thiserror::Error, Problem)]
+enum CreateError {
+    /// Another book has this title.
+    #[error("the title {0:?} is taken")]
+    #[problem(status = 409, code = "title_taken")]
+    TitleTaken(String),
+}
+
+async fn create_book(Json(new): Json<NewBook>) -> Result<Created<Book>, CreateError> {
+    if new.title == "Dune" {
+        return Err(CreateError::TitleTaken(new.title));
+    }
+    Ok(Created(Book { id: 1, title: new.title }))
+}
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let books = Router::new().route("/books", post(create_book));
+    App::new("Books API", "1.0.0", books).serve().await
+}
+```
+
+Run it and open <http://127.0.0.1:3000/docs>. The document of `POST /books` has a `201`, the `409` above, and the `400`, `413`, `415` and `422` of the JSON body. An empty title gives:
+
+```json
+{
+  "title": "Unprocessable Entity",
+  "status": 422,
+  "code": "validation_failed",
+  "detail": "the request breaks a validation rule",
+  "request_id": "0b5f7c5e-6d0c-4b0e-9d5b-0d1f4a6f2c11",
+  "errors": [{ "pointer": "/title", "code": "length", "params": { "max": 200, "min": 1 } }]
+}
+```
+
+The [`books` example](examples/books/api.rs) has state, path and query parameters, and a login check that documents its own `401`. A [test](tests/contract.rs) makes every documented error of it happen, and fails if one is missing or never happens.
+
+## What an `App` adds
+
+- `/docs` and `/openapi.json`. `no_docs()` leaves them out.
+- `/health`, which answers `ok`.
+- [Problem Details](https://www.rfc-editor.org/rfc/rfc9457) for every error, also for an unknown route, a crash or a time limit. JSON errors that you build yourself stay as they are.
+- The text of a server error goes to the log, never to the client.
+- An `x-request-id` in the response, in the error and in the log.
+- A time limit of 30 seconds. `timeout()` changes it.
+- A graceful shutdown on Ctrl-C and `SIGTERM`.
+
+`HOST` and `PORT` set the address, by default `127.0.0.1:3000`. In a container, set `HOST=0.0.0.0`.
+
+## With an existing axum project
+
+An `App` turns into a plain `axum::Router`, so you can start with one endpoint:
+
+```rust,no_run
+# use iskele::prelude::*;
+# async fn hello() -> String { "hello".to_owned() }
+# let old_router = iskele::axum::Router::<()>::new();
+let v2 = App::new("My API", "2.0.0", Router::new().route("/hello", get(hello)));
+let router = old_router.nest("/v2", v2.into_router());
+```
+
+It also works the other way around: `Router::merge` takes an `axum::Router`. Those routes are not in the document. Tower layers go in `Router::layer`.
+
+## Limits
+
+- The document is as exact as your error types. If two handlers share an enum, both list all its variants.
+- The extractors of axum itself, such as `axum::Json`, still work as input. They skip validation, and their errors are not in the document. Use the ones from `iskele::prelude`. The same goes for an error from a layer.
+- If the compiler says that `Handler` is not satisfied, look for an input type without `Validate`.
+- Error pointers follow `#[serde(rename_all)]`, but not a `#[serde(rename)]` to a different word.
+- There is no database layer, login or job queue here. Use the crates you like.
+
+## Development
+
+Requires [rustup](https://rustup.rs). The toolchain version comes from `rust-toolchain.toml`.
+
+```sh
+cargo fmt --all
+scripts/check.sh   # every check; it says what to install if a tool is missing
+```
+
+On Windows, run the script from Git Bash. See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow.
+
+## Security
+
+Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.

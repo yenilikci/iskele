@@ -1,0 +1,14 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-27
+
+### Added
+
+- `Router`, `get`, `post`, `put`, `patch` and `delete`, which only take handlers that document all their responses.
+- `Json`, `Query` and `Path`, which document how they fail. `Json` and `Query` need validation rules.
+- `#[derive(Problem)]` for handler errors.
+- `App` with a docs page, a health check, one error format, request ids, a time limit and a graceful shutdown.

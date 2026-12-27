@@ -1,0 +1,21 @@
+[package]
+name = "iskele-macros"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The Problem derive macro of the iskele crate"
+license.workspace = true
+repository.workspace = true
+# Only these files go into the published crate.
+include = ["src/**", "LICENSE-*"]
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1.0.112"
+quote = "1.0.47"
+syn = "2"
+
+[lints]
+workspace = true
