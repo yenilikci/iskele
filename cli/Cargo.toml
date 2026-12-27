@@ -1,0 +1,29 @@
+[package]
+name = "iskele-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Generates an iskele API from the tables of a PostgreSQL database"
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["axum", "api", "openapi", "postgresql", "codegen"]
+categories = ["command-line-utilities", "web-programming"]
+# Only these files go into the published crate.
+include = ["src/**", "LICENSE-*", "README.md"]
+
+[[bin]]
+name = "iskele"
+path = "src/main.rs"
+# Its docs would overwrite those of the library with the same name.
+doc = false
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+sqlparser = "0.64.0"
+sqlx = { version = "0.8.6", default-features = false, features = ["derive", "postgres", "runtime-tokio", "tls-rustls-ring-native-roots"] }
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", default-features = false, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

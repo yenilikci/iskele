@@ -17,9 +17,24 @@ export CARGO_BUILD_WARNINGS=deny
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked
 cargo test --workspace --all-features --locked
+
+# The generated code runs against a database of its own, which is deleted afterwards.
+if command -v initdb > /dev/null && command -v pg_ctl > /dev/null; then
+  db=$(mktemp -d)
+  trap 'pg_ctl -D "$db/data" -m immediate stop > /dev/null; rm -rf "$db"' EXIT
+  export LC_ALL=C
+  initdb -D "$db/data" -U postgres -A trust -E UTF8 > /dev/null
+  pg_ctl -D "$db/data" -o "-c listen_addresses='' -k $db" -l "$db/log" -w start > /dev/null
+  psql -q -v ON_ERROR_STOP=1 -h "$db" -U postgres -f cli/example/schema.sql
+  DATABASE_URL="postgres:///postgres?host=$db&user=postgres" \
+    cargo test -p iskele-cli -p iskele-example-library --locked -- --ignored
+else
+  echo "Skipped the tests of the generated code; they need PostgreSQL (initdb, pg_ctl and psql)"
+fi
+
 cargo doc --workspace --no-deps --all-features --locked
 # Its own folder: in the shared one, the next `cargo test` runs the old program.
-cargo package --workspace --locked --allow-dirty --quiet --target-dir target/package-check
+cargo package --workspace --exclude iskele-example-library --locked --allow-dirty --quiet --target-dir target/package-check
 cargo deny check
 typos
 

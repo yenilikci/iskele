@@ -41,7 +41,7 @@ One-time setup. Delete the checklists below once they are done.
 2. In `CHANGELOG.md`, move the `Unreleased` entries under a heading for the new version.
 3. Commit, merge to `main`, then tag that commit: `git tag v0.2.0 && git push origin v0.2.0`.
 4. Create the GitHub release: `gh release create v0.2.0 --generate-notes`.
-5. For crates.io, run `cargo publish --workspace`.
+5. For crates.io, run `cargo publish --workspace --exclude iskele-example-library`.
 
 ### Before the repository goes public
 

@@ -102,6 +102,17 @@ let router = old_router.nest("/v2", v2.into_router());
 
 It also works the other way around: `Router::merge` takes an `axum::Router`. Those routes are not in the document. Tower layers go in `Router::layer`.
 
+## From an existing PostgreSQL database
+
+`iskele-cli` reads your tables and writes the handlers, the validation rules and the errors as ordinary Rust code:
+
+```sh
+cargo install iskele-cli
+iskele generate --table authors --table books --guard crate::auth::CurrentUser
+```
+
+See [its README](https://github.com/yenilikci/iskele/tree/main/cli) and [the example](https://github.com/yenilikci/iskele/tree/main/cli/example).
+
 ## Limits
 
 - The document is as exact as your error types. If two handlers share an enum, both list all its variants.

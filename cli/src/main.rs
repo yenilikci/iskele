@@ -1,0 +1,304 @@
+//! Generates an [`iskele`](https://docs.rs/iskele) API from the tables of a `PostgreSQL` database.
+
+mod check;
+mod code;
+mod db;
+mod name;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use clap::{Args, Parser, Subcommand};
+use sqlx::{Connection, PgConnection};
+
+use crate::code::{MARK, Options};
+use crate::db::{Kind, Table};
+
+/// Columns with such a word in their name have to be hidden or shown on purpose.
+const SECRETS: [&str; 7] = [
+    "password", "passwd", "secret", "token", "hash", "salt", "api_key",
+];
+
+/// Generates an iskele API from the tables of a PostgreSQL database.
+#[derive(Parser)]
+#[command(name = "iskele", version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Write the code for some tables of the database in `DATABASE_URL`.
+    Generate(Generate),
+}
+
+#[derive(Args)]
+struct Generate {
+    /// A table to publish, with its schema if that is not `public`. Repeat it for more.
+    #[arg(long = "table", value_name = "TABLE")]
+    tables: Vec<String>,
+
+    /// A column to leave out of the API.
+    #[arg(long, value_name = "TABLE.COLUMN")]
+    hide: Vec<String>,
+
+    /// A column to publish although its name looks like a secret.
+    #[arg(long, value_name = "TABLE.COLUMN")]
+    show: Vec<String>,
+
+    /// An extractor that every handler takes first, such as `crate::auth::CurrentUser`.
+    #[arg(long, value_name = "PATH", value_parser = rust_path)]
+    guard: Option<String>,
+
+    /// The folder for the code.
+    #[arg(long, value_name = "FOLDER", default_value = "src/api")]
+    out: PathBuf,
+}
+
+/// Errors this program reports to the user.
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error("set DATABASE_URL, for example to postgres://localhost/my_app")]
+    NoUrl,
+    #[error("cannot read the database: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("name the tables to publish, such as `--table {first}`\nthe database has: {all}")]
+    NoTables { first: String, all: String },
+    #[error("the database has no tables")]
+    Empty,
+    #[error("the database has no ordinary table {0}")]
+    NoTable(String),
+    #[error("{0} needs a primary key of one column")]
+    NoKey(String),
+    #[error(
+        "{column} has the type {kind}, which is not supported yet; leave it out with `--hide {column}`"
+    )]
+    Type { column: String, kind: String },
+    #[error("no column is called {0}, so `--hide` or `--show` does nothing")]
+    NoColumn(String),
+    #[error("{0} is the primary key, so it cannot be hidden")]
+    HiddenKey(String),
+    #[error("{0} looks like a secret; choose `--hide {0}` or `--show {0}`")]
+    Secret(String),
+    #[error("{} exists, and iskele did not write it", .0.display())]
+    Foreign(PathBuf),
+    #[error("two tables would both be written to {}", .0.display())]
+    SameFile(PathBuf),
+    #[error("cannot use {}: {source}", path.display())]
+    File {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let Action::Generate(args) = Cli::parse().command;
+    match generate(args).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn generate(args: Generate) -> Result<(), Error> {
+    let url = std::env::var("DATABASE_URL").map_err(|_| Error::NoUrl)?;
+    let mut db = PgConnection::connect(&url).await?;
+    if args.tables.is_empty() {
+        let all = db::table_names(&mut db).await?;
+        return Err(match all.first() {
+            Some(first) => Error::NoTables {
+                first: first.clone(),
+                all: all.join(", "),
+            },
+            None => Error::Empty,
+        });
+    }
+
+    let options = Options {
+        command: command(&args),
+        guard: args.guard.clone(),
+    };
+    let mut tables = Vec::new();
+    let mut unused: BTreeSet<&String> = args.hide.iter().chain(&args.show).collect();
+    for name in args.tables.iter().collect::<BTreeSet<_>>() {
+        let table = db::table(&mut db, name, &args.hide).await?;
+        for column in &table.columns {
+            let column = format!("{name}.{}", column.name);
+            unused.remove(&column);
+            if looks_secret(&column) && !args.show.contains(&column) {
+                return Err(Error::Secret(column));
+            }
+        }
+        for column in &table.hidden {
+            unused.remove(&format!("{name}.{column}"));
+        }
+        if let Some(column) = &table.hidden_required {
+            println!("note: no POST for {name}, because it needs the hidden column {column}");
+        }
+        tables.push(table);
+    }
+    if let Some(column) = unused.first() {
+        return Err(Error::NoColumn((*column).clone()));
+    }
+
+    code::separate_names(&mut tables);
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    for table in &tables {
+        let path = args.out.join(format!("{}.rs", name::snake(&table.name)));
+        if files.iter().any(|(other, _)| *other == path) {
+            return Err(Error::SameFile(path));
+        }
+        files.push((path, code::table(table, &options)));
+    }
+    let module = args.out.join("mod.rs");
+    files.push((module.clone(), code::module(&tables, &options)));
+
+    write(&args.out, &files)?;
+    // The code is valid without it, only harder to read.
+    let formatted = Command::new("rustfmt")
+        .args(["--edition", "2024"])
+        .arg(&module)
+        .status();
+    if !formatted.is_ok_and(|status| status.success()) {
+        println!("note: rustfmt did not run, so the code is not formatted");
+    }
+
+    for (path, _) in &files {
+        println!("wrote {}", path.display());
+    }
+    println!("\nThe code needs these crates:\n{}", crates(&tables));
+    if options.guard.is_none() {
+        println!(
+            "\nwarning: without `--guard`, everyone who reaches the API can read and change these tables"
+        );
+    }
+    Ok(())
+}
+
+fn looks_secret(column: &str) -> bool {
+    let column = column.rsplit('.').next().unwrap_or(column).to_lowercase();
+    SECRETS.iter().any(|word| column.contains(word))
+}
+
+/// Writes the files, but only over files that this program wrote before.
+fn write(folder: &Path, files: &[(PathBuf, String)]) -> Result<(), Error> {
+    let failed = |path: &Path| {
+        let path = path.to_owned();
+        move |source| Error::File { path, source }
+    };
+    for (path, _) in files {
+        if path.exists() {
+            let old = std::fs::read_to_string(path).map_err(failed(path))?;
+            if !old.starts_with(MARK) {
+                return Err(Error::Foreign(path.clone()));
+            }
+        }
+    }
+    std::fs::create_dir_all(folder).map_err(failed(folder))?;
+    for (path, code) in files {
+        std::fs::write(path, code).map_err(failed(path))?;
+    }
+    Ok(())
+}
+
+/// The command that writes the same code again. It goes into `mod.rs`.
+fn command(args: &Generate) -> String {
+    let mut command = "iskele generate".to_owned();
+    let mut add = |flag: &str, value: &str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "_.:/-".contains(c);
+        let value = if value.chars().all(plain) {
+            value.to_owned()
+        } else {
+            format!("'{}'", value.replace('\'', r"'\''"))
+        };
+        command.extend([" --", flag, " ", &value]);
+    };
+    for table in &args.tables {
+        add("table", table);
+    }
+    for column in &args.hide {
+        add("hide", column);
+    }
+    for column in &args.show {
+        add("show", column);
+    }
+    if let Some(guard) = &args.guard {
+        add("guard", guard);
+    }
+    add("out", &args.out.to_string_lossy());
+    command
+}
+
+/// The `cargo add` commands for the crates that the code uses.
+fn crates(tables: &[Table]) -> String {
+    let mut sqlx = vec![
+        "postgres",
+        "runtime-tokio",
+        "tls-rustls",
+        "derive",
+        "macros",
+    ];
+    let mut schemars = Vec::new();
+    let mut lines = vec![
+        "  cargo add iskele validator thiserror".to_owned(),
+        "  cargo add serde --features derive".to_owned(),
+        "  cargo add tokio --features macros,rt-multi-thread".to_owned(),
+    ];
+    let uses = |wanted: fn(&Kind) -> bool| {
+        tables
+            .iter()
+            .flat_map(|table| &table.columns)
+            .any(|column| match &column.kind {
+                Kind::Array(element) => wanted(element),
+                kind => wanted(kind),
+            })
+    };
+    if uses(|kind| {
+        matches!(
+            kind,
+            Kind::Timestamptz | Kind::Timestamp | Kind::Date | Kind::Time
+        )
+    }) {
+        sqlx.push("chrono");
+        schemars.push("chrono04");
+        lines.push("  cargo add chrono --features serde".to_owned());
+    }
+    if uses(|kind| *kind == Kind::Uuid) {
+        sqlx.push("uuid");
+        schemars.push("uuid1");
+        lines.push("  cargo add uuid --features serde".to_owned());
+    }
+    if uses(|kind| *kind == Kind::Numeric) {
+        sqlx.push("rust_decimal");
+        schemars.push("rust_decimal1");
+        lines.push("  cargo add rust_decimal".to_owned());
+    }
+    if uses(|kind| matches!(kind, Kind::Json | Kind::Jsonb)) {
+        sqlx.push("json");
+        lines.push("  cargo add serde_json".to_owned());
+    }
+    lines.push(match schemars.as_slice() {
+        [] => "  cargo add schemars@0.9".to_owned(),
+        features => format!("  cargo add schemars@0.9 --features {}", features.join(",")),
+    });
+    lines.push(format!("  cargo add sqlx --features {}", sqlx.join(",")));
+    lines.join("\n")
+}
+
+/// The path goes into the code, so it must be nothing but a path.
+fn rust_path(text: &str) -> Result<String, String> {
+    let word = |word: &str| {
+        word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if text.split("::").all(word) {
+        Ok(text.to_owned())
+    } else {
+        Err("expected a path such as crate::auth::CurrentUser".to_owned())
+    }
+}

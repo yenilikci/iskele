@@ -1,0 +1,59 @@
+# iskele-cli
+
+Reads the tables of a PostgreSQL database and writes an API for them with [iskele](https://github.com/yenilikci/iskele). The result is ordinary Rust code in your project: list, get, create, change and delete, with validation, one error format and an OpenAPI document.
+
+## Usage
+
+```sh
+cargo install iskele-cli
+export DATABASE_URL=postgres://localhost/my_app
+iskele generate --table authors --table books --guard crate::auth::CurrentUser
+```
+
+This writes `src/api/mod.rs` and one file per table, and prints the `cargo add` commands for the crates that the code needs. Then serve it:
+
+```rust
+mod api;
+
+let pool = sqlx::PgPool::connect(&url).await?;
+let router = api::router().with_state(pool);
+App::new("My API", "1.0.0", router).serve().await?;
+```
+
+To add routes of your own, use `api::router().merge(my_routes)`. After a change to the tables, run the command again. It is at the top of `mod.rs`. Do not edit the generated files: the next run replaces them.
+
+[The example](https://github.com/yenilikci/iskele/tree/main/cli/example) has a schema, the code that comes out of it, and a guard.
+
+## What the database decides
+
+| In the database | In the API |
+|---|---|
+| `varchar(200)`, `CHECK (stars BETWEEN 1 AND 5)`, `CHECK (length(title) > 0)` | validation rules, also in the document |
+| any other `CHECK` | 422, with the name of the rule as the code |
+| unique index | 409, such as `title_taken` |
+| foreign key | 422, such as `author_id_unknown`; 409 `in_use` when you delete a row that others refer to |
+| default | the field is optional |
+| identity, generated column, `DEFAULT now()` | the field is read-only |
+| enum type | a Rust enum |
+| comments | descriptions in the document |
+
+Each endpoint documents only the errors that its own columns can cause.
+
+## What you decide
+
+- **Which tables.** Nothing is published unless you name it with `--table`.
+- **Who has access.** `--guard` puts an extractor of yours in front of every handler. It decides who gets in, but not which rows they see: everyone who passes it can read and change all rows. Without it, the API is open to everyone, and the program warns you.
+- **Which columns.** `--hide users.notes` leaves a column out. A column whose name looks like a secret, such as `password_hash`, needs a `--hide` or a `--show`.
+
+## Limits
+
+- A table needs a primary key of one column.
+- Not supported yet: `bytea`, domains, ranges, and arrays of enums. Leave such a column out with `--hide`.
+- Views and partitioned tables are not supported.
+- A `numeric` value can have at most 28 digits, because of `rust_decimal`.
+- An error that a trigger raises becomes a 500.
+- `null` in a create request means the default, if the column has one.
+
+## License
+
+MIT or Apache-2.0, at your choice.
