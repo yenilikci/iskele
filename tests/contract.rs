@@ -146,7 +146,11 @@ async fn the_document_describes_the_requests() {
     let create = &document["paths"]["/books"]["post"];
     assert_eq!(create["summary"], "Create book");
     assert_eq!(create["operationId"], "post_books");
-    assert_eq!(create["security"], json!([{ "token": [] }]));
+    assert_eq!(create["security"], json!([{ "bearer": [] }]));
+    assert_eq!(
+        document["components"]["securitySchemes"]["bearer"],
+        json!({ "type": "http", "scheme": "bearer" })
+    );
     assert!(create["responses"]["201"].is_object());
     assert_eq!(
         create["responses"]["default"]["content"]["application/problem+json"]["schema"]["$ref"],

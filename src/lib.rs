@@ -41,13 +41,14 @@
 //! - [`Router`] and [`get`], [`post`] and so on work as in axum, but they only
 //!   take handlers whose return type is a [`Reply`].
 //! - [`Json`], [`Query`] and [`Path`] read input. The first two validate it.
+//! - [`Auth`] is the user of a bearer token. [`Authenticate`] finds that user.
 //! - [`Problem`] is the trait of errors. Derive it.
 //! - [`App`] adds the docs page, the error format, logs and a graceful shutdown.
 //!
-//! To write an extractor that documents its own errors, see
-//! [`document`] and the `books` example in the repository.
+//! To write an extractor that documents its own errors, see [`document`].
 
 mod app;
+mod auth;
 mod extract;
 mod normalize;
 mod problem;
@@ -55,6 +56,7 @@ mod route;
 
 pub use aide;
 pub use app::App;
+pub use auth::{Auth, Authenticate};
 pub use axum;
 pub use extract::{Created, Json, Path, Query};
 pub use iskele_macros::Problem;
@@ -70,7 +72,8 @@ pub mod prelude {
     pub use validator::Validate;
 
     pub use crate::{
-        App, Created, Json, Path, Problem, Query, Router, delete, get, patch, post, put,
+        App, Auth, Authenticate, Created, Json, Path, Problem, Query, Router, delete, get, patch,
+        post, put,
     };
 }
 

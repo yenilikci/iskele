@@ -139,6 +139,17 @@ pub trait Problem: std::error::Error + Sized + 'static {
     fn case(&self) -> Case;
 }
 
+/// For the places that ask for an error type where nothing can fail.
+impl Problem for std::convert::Infallible {
+    fn cases() -> Vec<Case> {
+        Vec::new()
+    }
+
+    fn case(&self) -> Case {
+        match *self {}
+    }
+}
+
 /// Turns an error into a response.
 ///
 /// On a server error the text goes to the log and not to the client.

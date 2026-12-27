@@ -4,7 +4,9 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aide::openapi::{Info, OpenApi, Operation, Parameter, ReferenceOr, SchemaObject};
+use aide::openapi::{
+    Info, OpenApi, Operation, Parameter, ReferenceOr, SchemaObject, SecurityScheme,
+};
 use aide::scalar::Scalar;
 use aide::transform::TransformOpenApi;
 use axum::extract::Request;
@@ -20,6 +22,7 @@ use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
+use crate::auth::BEARER;
 use crate::extract::{path_parameter, unnamed};
 use crate::normalize::normalize;
 use crate::problem::{MEDIA_TYPE, ProblemDetails, SCHEMA_REF, media_type};
@@ -237,6 +240,7 @@ fn complete(api: &mut OpenApi) {
         .map(|(path, item)| (path.replace("{*", "{"), item))
         .collect();
 
+    let mut needs_token = false;
     for (path, item) in &mut paths.paths {
         let ReferenceOr::Item(item) = item else {
             continue;
@@ -253,6 +257,7 @@ fn complete(api: &mut OpenApi) {
                 continue;
             };
             operation.operation_id = Some(operation_id(method, path));
+            needs_token |= operation.security.iter().any(|s| s.contains_key(BEARER));
             name_path_parameters(operation, path);
             let responses = operation.responses.get_or_insert_with(Default::default);
             responses.default.get_or_insert_with(|| {
@@ -267,6 +272,18 @@ fn complete(api: &mut OpenApi) {
                 ReferenceOr::Item(response)
             });
         }
+    }
+    if needs_token {
+        let scheme = SecurityScheme::Http {
+            scheme: BEARER.to_owned(),
+            bearer_format: None,
+            description: None,
+            extensions: Default::default(),
+        };
+        api.components
+            .get_or_insert_with(Default::default)
+            .security_schemes
+            .insert(BEARER.to_owned(), ReferenceOr::Item(scheme));
     }
 }
 

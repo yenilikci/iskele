@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-27
+
+### Added
+
+- `Auth`, an extractor for the user of a bearer token, and `Authenticate`, which finds that user. The document says which endpoints need a token.
+- `Problem` for `Infallible`.
+
 ## [0.1.1] - 2026-12-27
 
 ### Fixed

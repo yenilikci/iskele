@@ -42,7 +42,14 @@ Each endpoint documents only the errors that its own columns can cause.
 ## What you decide
 
 - **Which tables.** Nothing is published unless you name it with `--table`.
-- **Who has access.** `--guard` puts an extractor of yours in front of every handler. It decides who gets in, but not which rows they see: everyone who passes it can read and change all rows. Without it, the API is open to everyone, and the program warns you.
+- **Who has access.** `--guard` puts an extractor of yours in front of every handler. It decides who gets in, but not which rows they see: everyone who passes it can read and change all rows. Without it, the API is open to everyone, and the program warns you. The shortest guard is `iskele::Auth` under a name of your own:
+
+  ```rust
+  // src/auth.rs, for `--guard crate::auth::CurrentUser`
+  pub type CurrentUser = iskele::Auth<User>;
+  ```
+
+  `User` implements `iskele::Authenticate`, which finds the user of a token.
 - **Which columns.** `--hide users.notes` leaves a column out. A column whose name looks like a secret, such as `password_hash`, needs a `--hide` or a `--show`.
 
 ## Limits

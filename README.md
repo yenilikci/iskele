@@ -76,6 +76,39 @@ Run it and open <http://127.0.0.1:3000/docs>. The document of `POST /books` has 
 
 The [`books` example](examples/books/api.rs) has state, path and query parameters, and a login check that documents its own `401`. A [test](tests/contract.rs) makes every documented error of it happen, and fails if one is missing or never happens.
 
+## Who sends the request
+
+`Auth` lets only requests with a valid bearer token reach a handler. You say how to find the user of a token:
+
+```rust,no_run
+# use std::convert::Infallible;
+# use iskele::prelude::*;
+struct User {
+    name: String,
+}
+
+impl Authenticate for User {
+    type State = Sessions; // the state of your router, such as a database pool
+    type Error = Infallible; // or an error enum, if the check itself can fail
+
+    async fn authenticate(token: &str, sessions: &Sessions) -> Result<Option<Self>, Infallible> {
+        Ok(sessions.find(token)) // `None` becomes a 401
+    }
+}
+
+async fn hello(Auth(user): Auth<User>) -> String {
+    format!("Hello, {}", user.name)
+}
+# #[derive(Clone)]
+# struct Sessions;
+# impl Sessions {
+#     fn find(&self, _: &str) -> Option<User> { None }
+# }
+# let _: Router = Router::new().route("/hello", get(hello)).with_state(Sessions);
+```
+
+The document marks the endpoint as one that needs a token, and lists the 401 and the cases of your error type. Only `hello` changes: a handler without `Auth` stays open to everyone.
+
 ## What an `App` adds
 
 - `/docs` and `/openapi.json`. `no_docs()` leaves them out.
@@ -119,7 +152,8 @@ See [its README](https://github.com/yenilikci/iskele/tree/main/cli) and [the exa
 - The extractors of axum itself, such as `axum::Json`, still work as input. They skip validation, and their errors are not in the document. Use the ones from `iskele::prelude`. The same goes for an error from a layer.
 - If the compiler says that `Handler` is not satisfied, look for an input type without `Validate`.
 - Error pointers follow `#[serde(rename_all)]`, but not a `#[serde(rename)]` to a different word.
-- There is no database layer, login or job queue here. Use the crates you like.
+- `Auth` reads bearer tokens. For a cookie or an API key, write an extractor and document it with `iskele::document`.
+- There is no database layer, session store or job queue here. Use the crates you like.
 
 ## Development
 

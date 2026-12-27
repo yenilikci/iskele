@@ -10,7 +10,7 @@ use sqlx::PgPool;
 
 fn app(pool: PgPool) -> App {
     let router = api::router().with_state(pool);
-    App::new("Library API", "1.0.0", router).with_openapi(auth::describe)
+    App::new("Library API", "1.0.0", router)
 }
 
 #[tokio::main]

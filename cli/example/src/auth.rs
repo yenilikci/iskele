@@ -1,58 +1,21 @@
-//! A guard for the generated handlers: they need a token, and their document says so.
+//! The guard of the generated handlers.
 
-use iskele::aide::generate::GenContext;
-use iskele::aide::openapi::{Operation, Response, SecurityScheme};
-use iskele::aide::transform::TransformOpenApi;
-use iskele::axum::extract::FromRequestParts;
-use iskele::axum::http::{header, request::Parts};
+use std::convert::Infallible;
+
 use iskele::prelude::*;
+use sqlx::PgPool;
 
-/// Tells the document how clients send the token.
-pub(crate) fn describe(api: TransformOpenApi<'_>) -> TransformOpenApi<'_> {
-    api.security_scheme(
-        "token",
-        SecurityScheme::Http {
-            scheme: "bearer".to_owned(),
-            bearer_format: None,
-            description: None,
-            extensions: Default::default(),
-        },
-    )
-}
+/// `--guard crate::auth::Token` puts this in front of every handler.
+pub(crate) type Token = Auth<Demo>;
 
-pub(crate) struct Token;
+pub(crate) struct Demo;
 
-#[derive(Debug, thiserror::Error, Problem)]
-pub(crate) enum AuthError {
-    /// The token is missing or wrong.
-    #[error("send the header `authorization: Bearer demo`")]
-    #[problem(status = 401, code = "unauthorized")]
-    Unauthorized,
-}
+impl Authenticate for Demo {
+    type State = PgPool;
+    type Error = Infallible;
 
-impl<S: Sync> FromRequestParts<S> for Token {
-    type Rejection = AuthError;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, AuthError> {
-        // A real app checks a session or a signed token here.
-        match parts.headers.get(header::AUTHORIZATION) {
-            Some(token) if token == "Bearer demo" => Ok(Self),
-            _ => Err(AuthError::Unauthorized),
-        }
-    }
-}
-
-impl iskele::aide::OperationInput for Token {
-    fn operation_input(_: &mut GenContext, operation: &mut Operation) {
-        let token = ("token".to_owned(), Vec::new());
-        operation.security.push([token].into_iter().collect());
-    }
-
-    fn inferred_early_responses(
-        _: &mut GenContext,
-        operation: &mut Operation,
-    ) -> Vec<(Option<u16>, Response)> {
-        iskele::document(operation, &AuthError::cases());
-        Vec::new()
+    async fn authenticate(token: &str, _: &PgPool) -> Result<Option<Self>, Infallible> {
+        // A real app looks for the token in the database here.
+        Ok((token == "demo").then_some(Self))
     }
 }

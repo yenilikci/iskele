@@ -1,9 +1,6 @@
+use std::convert::Infallible;
 use std::sync::Arc;
 
-use iskele::aide::openapi::{Operation, Response, SecurityScheme};
-use iskele::aide::{OperationInput, generate::GenContext};
-use iskele::axum::extract::FromRequestParts;
-use iskele::axum::http::{header, request::Parts};
 use iskele::prelude::*;
 use tokio::sync::Mutex;
 
@@ -16,17 +13,7 @@ pub(crate) fn app() -> App {
         .route("/books/{id}", get(show_book).delete(delete_book))
         .with_state(Store::default());
 
-    App::new("Books API", "1.0.0", books).with_openapi(|api| {
-        api.description("A shelf of books.").security_scheme(
-            "token",
-            SecurityScheme::Http {
-                scheme: "bearer".to_owned(),
-                bearer_format: None,
-                description: None,
-                extensions: Default::default(),
-            },
-        )
-    })
+    App::new("Books API", "1.0.0", books).with_openapi(|api| api.description("A shelf of books."))
 }
 
 type Store = Arc<Mutex<Shelf>>;
@@ -90,7 +77,7 @@ async fn list_books(State(store): State<Store>, Query(page): Query<Page>) -> Jso
 }
 
 async fn create_book(
-    _: CurrentUser,
+    _: Auth<Librarian>,
     State(store): State<Store>,
     Json(new): Json<NewBook>,
 ) -> Result<Created<Book>, CreateError> {
@@ -121,7 +108,7 @@ async fn show_book(
 }
 
 async fn delete_book(
-    _: CurrentUser,
+    _: Auth<Librarian>,
     State(store): State<Store>,
     Path(id): Path<u64>,
 ) -> Result<NoContent, LookupError> {
@@ -131,41 +118,14 @@ async fn delete_book(
     Ok(NoContent)
 }
 
-/// An extractor of your own: a handler that takes it needs a token, and its
-/// document says so.
-struct CurrentUser;
+/// Whoever has the token. A real app returns the user that the token belongs to.
+struct Librarian;
 
-#[derive(Debug, thiserror::Error, Problem)]
-enum AuthError {
-    /// The token is missing or wrong.
-    #[error("send the header `authorization: Bearer demo`")]
-    #[problem(status = 401, code = "unauthorized")]
-    Unauthorized,
-}
+impl Authenticate for Librarian {
+    type State = Store;
+    type Error = Infallible;
 
-impl<S: Sync> FromRequestParts<S> for CurrentUser {
-    type Rejection = AuthError;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, AuthError> {
-        // A real app checks a session or a signed token here.
-        match parts.headers.get(header::AUTHORIZATION) {
-            Some(token) if token == "Bearer demo" => Ok(Self),
-            _ => Err(AuthError::Unauthorized),
-        }
-    }
-}
-
-impl OperationInput for CurrentUser {
-    fn operation_input(_: &mut GenContext, operation: &mut Operation) {
-        let token = ("token".to_owned(), Vec::new());
-        operation.security.push([token].into_iter().collect());
-    }
-
-    fn inferred_early_responses(
-        _: &mut GenContext,
-        operation: &mut Operation,
-    ) -> Vec<(Option<u16>, Response)> {
-        iskele::document(operation, &AuthError::cases());
-        Vec::new()
+    async fn authenticate(token: &str, _: &Store) -> Result<Option<Self>, Infallible> {
+        Ok((token == "demo").then_some(Self))
     }
 }
