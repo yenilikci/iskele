@@ -77,8 +77,7 @@ fn route(request: &Request) -> Option<(String, String)> {
 }
 
 /// Whether an endpoint is in the document, but not this error of it. Such an
-/// error comes from a layer or from an extractor of axum itself. The `default`
-/// response stands for all server errors.
+/// error comes from a layer or from an extractor of axum itself.
 fn is_missing(api: &OpenApi, method: &str, path: &str, problem: &ProblemDetails) -> bool {
     let item = api.paths.as_ref().and_then(|paths| paths.paths.get(path));
     let Some(ReferenceOr::Item(item)) = item else {
@@ -96,9 +95,8 @@ fn is_missing(api: &OpenApi, method: &str, path: &str, problem: &ProblemDetails)
         return false;
     };
     let response = responses.responses.get(&DocStatus::Code(problem.status));
-    let listed = matches!(response, Some(ReferenceOr::Item(response))
-        if documented_codes(response).iter().any(|code| *code == problem.code));
-    problem.status < 500 && !listed
+    !matches!(response, Some(ReferenceOr::Item(response))
+        if documented_codes(response).iter().any(|code| *code == problem.code))
 }
 
 fn is_text(headers: &HeaderMap) -> bool {

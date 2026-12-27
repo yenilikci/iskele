@@ -1,7 +1,7 @@
 //! Who sends a request.
 
 use aide::generate::GenContext;
-use aide::openapi::{Operation, Response as Documented};
+use aide::openapi::{Operation, Response as Documented, StatusCode as DocStatus};
 use aide::operation::OperationInput;
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::request::Parts;
@@ -134,7 +134,7 @@ impl<T: Authenticate> OperationInput for Auth<T> {
     fn inferred_early_responses(
         _: &mut GenContext,
         operation: &mut Operation,
-    ) -> Vec<(Option<u16>, Documented)> {
+    ) -> Vec<(Option<DocStatus>, Documented)> {
         document(operation, &[UNAUTHORIZED]);
         document(operation, &T::Error::cases());
         Vec::new()

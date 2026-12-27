@@ -17,7 +17,7 @@ An API kit for [axum](https://github.com/tokio-rs/axum). You write plain handler
 
 ```sh
 cargo add iskele validator thiserror
-cargo add schemars@0.9
+cargo add schemars
 cargo add serde --features derive
 cargo add tokio --features macros,rt-multi-thread
 ```
@@ -61,7 +61,7 @@ async fn main() -> std::io::Result<()> {
 }
 ```
 
-Run it and open <http://127.0.0.1:3000/docs>. The document of `POST /books` has a `201`, the `409` above, and the `400`, `413`, `415` and `422` of the JSON body. An empty title gives:
+Run it and open <http://127.0.0.1:3000/docs>. The document of `POST /books` has a `201`, the `409` above, the `400`, `413`, `415` and `422` of the JSON body, and the `500` and `503` of every endpoint: a crash and the time limit. An empty title gives:
 
 ```json
 {
@@ -115,7 +115,7 @@ The document marks the endpoint as one that needs a token, and lists the 401 and
 - `/health`, which answers `ok`.
 - [Problem Details](https://www.rfc-editor.org/rfc/rfc9457) for every error, also for an unknown route, a crash or a time limit. JSON errors that you build yourself stay as they are.
 - The text of a server error goes to the log, never to the client.
-- While you develop, a warning in the log when an endpoint answers with a 4xx that is not in its document. It comes from a layer or from an extractor of axum itself.
+- While you develop, a warning in the log when an endpoint answers with an error that is not in its document. It comes from a layer or from an extractor of axum itself.
 - An `x-request-id` in the response, in the error and in the log.
 - A time limit of 30 seconds. `timeout()` changes it.
 - A graceful shutdown on Ctrl-C and `SIGTERM`.
@@ -134,6 +134,16 @@ let app = App::new("My API", "1.0.0", Router::new().route("/hello", get(hello)))
 std::fs::write("openapi.json", serde_json::to_string_pretty(app.openapi())?)?;
 # Ok(())
 # }
+```
+
+## In a typed client
+
+The codes of an endpoint are fixed values in the document, so a client that is generated from it knows them. With [`openapi-typescript` and `openapi-fetch`](https://openapi-ts.dev):
+
+```ts
+const { error } = await api.POST("/books", { body: { title: "Dune" } });
+if (error?.code === "title_taken") rename();
+if (error?.code === "title_takne") rename(); // does not compile
 ```
 
 ## With an existing axum project
@@ -165,6 +175,7 @@ See [its README](https://github.com/yenilikci/iskele/tree/main/cli) and [the exa
 
 - The document is as exact as your error types. If two handlers share an enum, both list all its variants.
 - The extractors of axum itself, such as `axum::Json`, still work as input. They skip validation, and their errors are not in the document. Use the ones from `iskele::prelude`. The same goes for an error from a layer. A debug build logs a warning when that happens.
+- iskele uses a preview of [`aide`](https://github.com/tamasfe/aide) 0.16, because the stable version needs an old `schemars`. If you use `aide` yourself, take the same version, or `iskele::aide`.
 - If the compiler says that `Handler` is not satisfied, look for an input type without `Validate`.
 - Error pointers follow `#[serde(rename_all)]`, but not a `#[serde(rename)]` to a different word. For a field called `type`, write `r#type`.
 - An error in a map or a set points to the whole map or set.

@@ -117,7 +117,7 @@ impl<T: JsonSchema + Validate> OperationInput for Json<T> {
     fn inferred_early_responses(
         _: &mut GenContext,
         operation: &mut Operation,
-    ) -> Vec<(Option<u16>, openapi::Response)> {
+    ) -> Vec<(Option<openapi::StatusCode>, openapi::Response)> {
         document(operation, BODY);
         Vec::new()
     }
@@ -136,9 +136,9 @@ impl<T: JsonSchema> OperationOutput for Json<T> {
     fn inferred_responses(
         ctx: &mut GenContext,
         operation: &mut Operation,
-    ) -> Vec<(Option<u16>, openapi::Response)> {
+    ) -> Vec<(Option<openapi::StatusCode>, openapi::Response)> {
         Self::operation_response(ctx, operation)
-            .map(|response| (Some(200), response))
+            .map(|response| (Some(openapi::StatusCode::Code(200)), response))
             .into_iter()
             .collect()
     }
@@ -168,9 +168,9 @@ impl<T: JsonSchema> OperationOutput for Created<T> {
     fn inferred_responses(
         ctx: &mut GenContext,
         operation: &mut Operation,
-    ) -> Vec<(Option<u16>, openapi::Response)> {
+    ) -> Vec<(Option<openapi::StatusCode>, openapi::Response)> {
         Self::operation_response(ctx, operation)
-            .map(|response| (Some(201), response))
+            .map(|response| (Some(openapi::StatusCode::Code(201)), response))
             .into_iter()
             .collect()
     }
@@ -206,7 +206,7 @@ impl<T: JsonSchema + Validate> OperationInput for Query<T> {
     fn inferred_early_responses(
         _: &mut GenContext,
         operation: &mut Operation,
-    ) -> Vec<(Option<u16>, openapi::Response)> {
+    ) -> Vec<(Option<openapi::StatusCode>, openapi::Response)> {
         document(operation, QUERY);
         Vec::new()
     }
@@ -263,7 +263,7 @@ impl<T: JsonSchema> OperationInput for Path<T> {
     fn inferred_early_responses(
         _: &mut GenContext,
         operation: &mut Operation,
-    ) -> Vec<(Option<u16>, openapi::Response)> {
+    ) -> Vec<(Option<openapi::StatusCode>, openapi::Response)> {
         document(operation, PATH);
         Vec::new()
     }

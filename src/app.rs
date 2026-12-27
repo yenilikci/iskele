@@ -25,7 +25,7 @@ use tracing::Level;
 use crate::auth::BEARER;
 use crate::extract::{path_parameter, unnamed};
 use crate::normalize::normalize;
-use crate::problem::{MEDIA_TYPE, ProblemDetails, SCHEMA_REF, media_type};
+use crate::problem::{Case, ProblemDetails, document};
 use crate::route::Router;
 
 /// An API that is ready to serve.
@@ -217,6 +217,20 @@ async fn shutdown() {
     tracing::info!("shutting down");
 }
 
+/// What the layers of the app can do to every endpoint.
+const OWN: [Case; 2] = [
+    Case {
+        status: 500,
+        code: "internal_server_error",
+        description: "The server crashed.",
+    },
+    Case {
+        status: 503,
+        code: "service_unavailable",
+        description: "The time limit is over.",
+    },
+];
+
 /// Adds what a handler cannot know: its route and the errors of the app itself.
 fn complete(api: &mut OpenApi) {
     let problem = SchemaSettings::draft07()
@@ -266,18 +280,7 @@ fn complete(api: &mut OpenApi) {
             operation.operation_id = Some(operation_id(method, path));
             needs_token |= operation.security.iter().any(|s| s.contains_key(BEARER));
             name_path_parameters(operation, path);
-            let responses = operation.responses.get_or_insert_with(Default::default);
-            responses.default.get_or_insert_with(|| {
-                let mut response = aide::openapi::Response {
-                    description: "Any other error, such as a time limit or a crash.".to_owned(),
-                    ..Default::default()
-                };
-                let schema = json_schema!({ "$ref": SCHEMA_REF });
-                response
-                    .content
-                    .insert(MEDIA_TYPE.to_owned(), media_type(schema));
-                ReferenceOr::Item(response)
-            });
+            document(operation, &OWN);
         }
     }
     if needs_token {

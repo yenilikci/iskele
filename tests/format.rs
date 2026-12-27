@@ -256,21 +256,20 @@ async fn an_error_that_is_not_in_the_document_is_logged() {
     for (app, prefix) in [(app().into_router(), ""), (nested, "/v2")] {
         for (method, path) in [
             ("POST", "/plain/7"), // no content type
-            // These are in the document, or have no endpoint, or are server errors.
+            // These are in the document, or have no endpoint.
             ("POST", "/sign-up"),
             ("GET", "/plain/7"),
             ("GET", "/nowhere"),
             ("POST", "/raw/json"),
             ("GET", "/slow"),
+            ("GET", "/crash"),
+            ("GET", "/storage"),
         ] {
             let request = Request::builder().method(method);
             let request = request.uri(format!("{prefix}{path}"));
             let request = request.body(Body::empty()).unwrap();
             let (status, ..) = send(app.clone(), request).await;
-            assert!(
-                status.is_client_error() || status == 503,
-                "{path}: {status}"
-            );
+            assert!(!status.is_success(), "{path}: {status}");
         }
     }
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();

@@ -73,7 +73,7 @@ fn expand(input: &DeriveInput) -> syn::Result<Tokens> {
                 _: &mut ::iskele::aide::generate::GenContext,
                 operation: &mut ::iskele::aide::openapi::Operation,
             ) -> ::std::vec::Vec<(
-                ::std::option::Option<u16>,
+                ::std::option::Option<::iskele::aide::openapi::StatusCode>,
                 ::iskele::aide::openapi::Response,
             )> {
                 ::iskele::document(operation, &<Self as ::iskele::Problem>::cases());

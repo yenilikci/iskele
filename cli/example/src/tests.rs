@@ -211,6 +211,13 @@ fn documented(document: &Value) -> BTreeSet<Failure> {
                 let codes = &response["content"]["application/problem+json"]["schema"]["allOf"][1]
                     ["properties"]["code"]["enum"];
                 for code in codes.as_array().into_iter().flatten() {
+                    // A crash and the time limit, which every endpoint has.
+                    if ["internal_server_error", "service_unavailable"]
+                        .iter()
+                        .any(|own| code == own)
+                    {
+                        continue;
+                    }
                     failures.insert((
                         method.clone(),
                         path.clone(),

@@ -80,6 +80,13 @@ fn documented(document: &Value) -> BTreeSet<Failure> {
                 let codes = &response["content"]["application/problem+json"]["schema"]["allOf"][1]
                     ["properties"]["code"]["enum"];
                 for code in codes.as_array().into_iter().flatten() {
+                    // A crash and the time limit, which every endpoint has.
+                    if ["internal_server_error", "service_unavailable"]
+                        .iter()
+                        .any(|own| code == own)
+                    {
+                        continue;
+                    }
                     failures.insert((
                         method.clone(),
                         path.clone(),
@@ -152,10 +159,8 @@ async fn the_document_describes_the_requests() {
         json!({ "type": "http", "scheme": "bearer" })
     );
     assert!(create["responses"]["201"].is_object());
-    assert_eq!(
-        create["responses"]["default"]["content"]["application/problem+json"]["schema"]["$ref"],
-        "#/components/schemas/ProblemDetails"
-    );
+    // A response with any `code` would make a typo in a typed client compile.
+    assert!(create["responses"]["default"].is_null());
     let title = &document["components"]["schemas"]["NewBook"]["properties"]["title"];
     assert_eq!(
         (&title["minLength"], &title["maxLength"]),
