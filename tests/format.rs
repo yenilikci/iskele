@@ -39,6 +39,15 @@ struct Address {
     post_code: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct Names(Vec<String>);
+
+impl Validate for Names {
+    fn validate(&self) -> Result<(), validator::ValidationErrors> {
+        Ok(())
+    }
+}
+
 async fn storage() -> Result<String, StorageError> {
     Err(StorageError::Offline)
 }
@@ -46,6 +55,10 @@ async fn storage() -> Result<String, StorageError> {
 async fn sign_up(Json(form): Json<SignUp>) -> String {
     let addresses = form.past_addresses.len() + usize::from(form.home_address.is_some());
     format!("{} {addresses}", form.repeat_password.len())
+}
+
+async fn names(Json(names): Json<Names>) -> String {
+    names.0.len().to_string()
 }
 
 async fn crash() -> String {
@@ -81,6 +94,7 @@ fn app() -> App {
     let router = Router::new()
         .route("/storage", get(storage))
         .route("/sign-up", post(sign_up))
+        .route("/names", post(names))
         .route("/crash", get(crash))
         .route("/slow", get(slow))
         .route("/users/{user}/{*file}", get(file))
@@ -171,6 +185,21 @@ async fn validation_errors_use_the_names_of_the_client() {
         ])
     );
     assert!(!body.to_string().contains("hunter"), "{body}");
+}
+
+#[tokio::test]
+async fn an_array_does_not_fill_the_fields_by_position() {
+    let as_object = json!({ "newPassword": "a", "repeatPassword": "a" });
+    assert_eq!(post_json("/sign-up", &as_object).await.0, 200);
+    for body in ["[\"a\", \"a\", null, []]", " \n[]"] {
+        let problem = problem(post_json("/sign-up", &body).await);
+        assert_eq!(
+            (&problem["status"], &problem["code"]),
+            (&json!(422), &json!("invalid_body"))
+        );
+    }
+    // A handler can still ask for an array.
+    assert_eq!(post_json("/names", &json!(["a", "b"])).await.2, "2");
 }
 
 #[tokio::test]

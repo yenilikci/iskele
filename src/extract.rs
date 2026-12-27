@@ -8,6 +8,7 @@ use aide::openapi::{
     SchemaObject,
 };
 use aide::operation::{OperationInput, OperationOutput};
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
@@ -17,6 +18,7 @@ use schemars::generate::SchemaSettings;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use serde_json::value::RawValue;
 use validator::{Validate, ValidationError, ValidationErrors, ValidationErrorsKind};
 
 use crate::problem::{Case, FieldError, ProblemDetails, document};
@@ -94,9 +96,20 @@ where
     type Rejection = ProblemDetails;
 
     async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        let axum::Json(value) = axum::Json::<T>::from_request(request, state)
+        let refuse = |error: JsonRejection| reject(BODY, error.status(), error.body_text());
+        let body = axum::Json::<Box<RawValue>>::from_request(request, state)
             .await
-            .map_err(|rejection| reject(BODY, rejection.status(), rejection.body_text()))?;
+            .map_err(refuse)?;
+        // shortcut: only the outermost value. Inside of it, `serde` still fills a
+        // struct from an array; that needs a deserializer of our own.
+        if body.get().starts_with('[') && schema::<T>()["type"] == "object" {
+            return Err(
+                ProblemDetails::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_body")
+                    .detail("expected a JSON object, not an array"),
+            );
+        }
+        let axum::Json(value) =
+            axum::Json::<T>::from_bytes(body.get().as_bytes()).map_err(refuse)?;
         validate(&value)?;
         Ok(Self(value))
     }
@@ -307,16 +320,20 @@ fn reject(cases: &[Case], status: StatusCode, detail: String) -> ProblemDetails 
     }
 }
 
+fn schema<T: JsonSchema>() -> Value {
+    SchemaSettings::draft07()
+        .with(|settings| settings.inline_subschemas = true)
+        .into_generator()
+        .into_root_schema_for::<T>()
+        .to_value()
+}
+
 fn validate<T: Validate + JsonSchema>(value: &T) -> Result<(), ProblemDetails> {
     let Err(errors) = value.validate() else {
         return Ok(());
     };
-    let schema = SchemaSettings::draft07()
-        .with(|settings| settings.inline_subschemas = true)
-        .into_generator()
-        .into_root_schema_for::<T>();
     let mut fields = Vec::new();
-    collect(&errors, schema.as_value(), "", &mut fields);
+    collect(&errors, &schema::<T>(), "", &mut fields);
     fields.sort_by(|a, b| (&a.pointer, &a.code).cmp(&(&b.pointer, &b.code)));
 
     let mut problem = ProblemDetails::new(StatusCode::UNPROCESSABLE_ENTITY, VALIDATION.code)

@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-27
+
+### Fixed
+
+- `Json` no longer accepts an array for a struct, such as `["A title", 12]`. It filled the fields by position, although the document asks for an object. An array for a struct inside of the body is still accepted.
+
 ## iskele-cli 0.1.0 - 2026-12-27
 
 ### Added
