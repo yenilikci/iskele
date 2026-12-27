@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## iskele-cli 0.2.1 - 2026-12-27
+
+### Fixed
+
+- A constraint that PostgreSQL 18 does not enforce (`NOT ENFORCED`) no longer becomes a documented error or a validation rule.
+
 ## iskele-cli 0.2.0 - 2026-12-27
 
 ### Added

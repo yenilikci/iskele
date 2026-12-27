@@ -189,20 +189,24 @@ pub(crate) async fn table(
     }
 
     let (delete_blocked, update_blocked): (bool, Vec<String>) = sqlx::query_as(
-        "WITH RECURSIVE deleted(oid) AS (
+        "WITH RECURSIVE enforced AS (
+            -- Before PostgreSQL 18 there is no such column, and every constraint is enforced.
+            SELECT * FROM pg_constraint c
+            WHERE to_jsonb(c) ->> 'conenforced' IS DISTINCT FROM 'false'
+        ), deleted(oid) AS (
             SELECT $1::int8::oid
             UNION
-            SELECT c.conrelid FROM pg_constraint c JOIN deleted d ON c.confrelid = d.oid
+            SELECT c.conrelid FROM enforced c JOIN deleted d ON c.confrelid = d.oid
             WHERE c.contype = 'f' AND c.confdeltype = 'c'
         )
         SELECT
             EXISTS (
-                SELECT 1 FROM pg_constraint c JOIN deleted d ON c.confrelid = d.oid
+                SELECT 1 FROM enforced c JOIN deleted d ON c.confrelid = d.oid
                 WHERE c.contype = 'f' AND c.confdeltype IN ('a', 'r')
             ),
             ARRAY(
                 SELECT DISTINCT a.attname::text
-                FROM pg_constraint c
+                FROM enforced c
                 JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = ANY (c.confkey)
                 WHERE c.contype = 'f' AND c.confrelid = $1::int8::oid
                     AND c.confupdtype IN ('a', 'r')
@@ -417,6 +421,8 @@ async fn other_constraints(
             r.relname::text, pg_get_expr(c.conbin, c.conrelid)
         FROM pg_constraint c LEFT JOIN pg_class r ON r.oid = c.confrelid
         WHERE c.conrelid = $1::int8::oid AND c.contype IN ('f', 'c', 'x')
+            -- PostgreSQL 18 has constraints that it does not enforce.
+            AND to_jsonb(c) ->> 'conenforced' IS DISTINCT FROM 'false'
         ORDER BY 1",
     )
     .bind(oid)

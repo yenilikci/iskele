@@ -56,6 +56,7 @@ Each endpoint documents only the errors that its own columns can cause.
 
 ## Limits
 
+- Tested with PostgreSQL 14, 16, 17 and 18.
 - A table needs a primary key, without arrays or JSON.
 - A list is always in the order of the primary key, and a filter only finds equal values.
 - Not supported yet: `bytea`, domains, ranges, and arrays of enums. Leave such a column out with `--hide`.

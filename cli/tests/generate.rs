@@ -71,3 +71,43 @@ fn a_file_of_the_user_is_not_overwritten() {
     assert!(error(&run(&folder, "--table books").unwrap()).contains("did not write it"));
     assert_eq!(fs::read_to_string(&file).unwrap(), "// mine");
 }
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn a_constraint_that_is_not_enforced_is_no_error() {
+    let version = psql("SHOW server_version_num").unwrap();
+    if version.parse::<u32>().unwrap() < 180_000 {
+        return; // PostgreSQL 18 is the first version with such constraints.
+    }
+    psql(
+        "DROP SCHEMA IF EXISTS loose CASCADE;
+        CREATE SCHEMA loose;
+        CREATE TABLE loose.parents (id int PRIMARY KEY);
+        CREATE TABLE loose.children (
+            id int PRIMARY KEY,
+            parent_id int REFERENCES loose.parents NOT ENFORCED,
+            size int CHECK (size > 0) NOT ENFORCED,
+            name text CHECK (name <> 'x') NOT ENFORCED
+        );",
+    )
+    .unwrap();
+    let tables = "--table loose.parents --table loose.children";
+    let (folder, output) = generate("loose", tables).unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+
+    let read = |file| fs::read_to_string(folder.join("src/api").join(file)).unwrap();
+    assert!(!read("parents.rs").contains("in_use"));
+    let children = read("children.rs");
+    for rule in ["_fkey", "_check", "range(min = 1))"] {
+        assert!(!children.contains(rule), "{rule}");
+    }
+}
+
+fn psql(sql: &str) -> io::Result<String> {
+    let url = std::env::var("DATABASE_URL").map_err(io::Error::other)?;
+    let output = Command::new("psql")
+        .args([&url, "-qAt", "-v", "ON_ERROR_STOP=1", "-c", sql])
+        .output()?;
+    assert!(output.status.success(), "{}", error(&output));
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
