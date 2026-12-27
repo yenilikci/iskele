@@ -1,5 +1,8 @@
 //! Every error has the same format, wherever it comes from.
 
+use std::collections::HashMap;
+use std::io;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iskele::axum;
@@ -48,6 +51,15 @@ impl Validate for Names {
     }
 }
 
+#[derive(Deserialize, JsonSchema, Validate)]
+struct Shelf {
+    #[validate(length(min = 1))]
+    r#type: String,
+    #[validate(nested)]
+    #[serde(default)]
+    rooms: HashMap<String, Address>,
+}
+
 async fn storage() -> Result<String, StorageError> {
     Err(StorageError::Offline)
 }
@@ -59,6 +71,16 @@ async fn sign_up(Json(form): Json<SignUp>) -> String {
 
 async fn names(Json(names): Json<Names>) -> String {
     names.0.len().to_string()
+}
+
+async fn shelves(Json(shelves): Json<Vec<Shelf>>) -> String {
+    let rooms = shelves.iter().map(|shelf| shelf.rooms.len());
+    format!("{} {}", shelves.len(), rooms.sum::<usize>())
+}
+
+/// The error of this extractor is not in the document.
+async fn plain(body: axum::Json<Value>) -> String {
+    body.to_string()
 }
 
 async fn crash() -> String {
@@ -95,6 +117,8 @@ fn app() -> App {
         .route("/storage", get(storage))
         .route("/sign-up", post(sign_up))
         .route("/names", post(names))
+        .route("/shelves", post(shelves))
+        .route("/plain/{id}", post(plain))
         .route("/crash", get(crash))
         .route("/slow", get(slow))
         .route("/users/{user}/{*file}", get(file))
@@ -185,6 +209,82 @@ async fn validation_errors_use_the_names_of_the_client() {
         ])
     );
     assert!(!body.to_string().contains("hunter"), "{body}");
+}
+
+#[tokio::test]
+async fn an_error_points_into_a_list_and_at_a_map() {
+    let shelves = json!([
+        { "type": "a" },
+        { "type": "", "rooms": { "x": { "postCode": "1" }, "y": { "postCode": "2" } } },
+    ]);
+    let body = problem(post_json("/shelves", &shelves).await);
+    assert_eq!(
+        body["errors"],
+        json!([
+            { "pointer": "/1/rooms", "code": "length", "params": { "equal": 5 } },
+            { "pointer": "/1/type", "code": "length", "params": { "min": 1 } },
+        ])
+    );
+}
+
+/// Collects what the app logs.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, text: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(text)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_error_that_is_not_in_the_document_is_logged() {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let nested = axum::Router::new().nest("/v2", app().into_router());
+    for (app, prefix) in [(app().into_router(), ""), (nested, "/v2")] {
+        for (method, path) in [
+            ("POST", "/plain/7"), // no content type
+            // These are in the document, or have no endpoint, or are server errors.
+            ("POST", "/sign-up"),
+            ("GET", "/plain/7"),
+            ("GET", "/nowhere"),
+            ("POST", "/raw/json"),
+            ("GET", "/slow"),
+        ] {
+            let request = Request::builder().method(method);
+            let request = request.uri(format!("{prefix}{path}"));
+            let request = request.body(Body::empty()).unwrap();
+            let (status, ..) = send(app.clone(), request).await;
+            assert!(
+                status.is_client_error() || status == 503,
+                "{path}: {status}"
+            );
+        }
+    }
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let missing = "the document of POST /plain/{id} does not list this answer: \
+        415 unsupported_media_type";
+    assert_eq!(log.matches("does not list").count(), 2, "{log}");
+    assert_eq!(log.matches(missing).count(), 2, "{log}");
+}
+
+#[tokio::test]
+async fn the_document_is_there_without_a_server() {
+    let document = serde_json::to_value(app().openapi()).unwrap();
+    let served: Value = serde_json::from_str(&get_path("/openapi.json").await.2).unwrap();
+    assert_eq!(document, served);
 }
 
 #[tokio::test]

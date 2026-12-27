@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-27
+
+### Added
+
+- `App::openapi`, which gives you the document without a server.
+- A debug build logs a warning when an endpoint answers with a 4xx that is not in its document.
+
+### Fixed
+
+- The errors of a body that is a list, such as `Json<Vec<T>>`, point to the item: `/0/title` instead of `/_tmp_validator/0/title`.
+- An error in a map or a set points to the whole of it. It had the position of the entry, which says nothing about the body.
+
 ## iskele-cli 0.2.1 - 2026-12-27
 
 ### Fixed

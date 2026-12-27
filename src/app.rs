@@ -76,6 +76,12 @@ impl App {
         self
     }
 
+    /// The document, for example to write it to a file without starting a server.
+    #[must_use]
+    pub const fn openapi(&self) -> &OpenApi {
+        &self.api
+    }
+
     /// Leaves out `/openapi.json` and `/docs`.
     pub fn no_docs(mut self) -> Self {
         self.docs = false;
@@ -98,14 +104,15 @@ impl App {
     pub fn into_router(self) -> axum::Router {
         use axum::routing::get;
 
+        let api = Arc::new(self.api);
         let mut router = self.router.route("/health", get(|| async { "ok" }));
         if self.docs {
             // The relative URL also works when the app is nested under a path.
             let page = Scalar::new("openapi.json")
-                .with_title(&self.api.info.title)
+                .with_title(&api.info.title)
                 .html();
             let page = axum::body::Bytes::from(page);
-            let api = Arc::new(self.api);
+            let api = Arc::clone(&api);
             router = router
                 .route("/docs", get(move || async move { Html(page) }))
                 .route(
@@ -121,7 +128,7 @@ impl App {
                 self.timeout,
             ))
             .layer(CatchPanicLayer::new())
-            .layer(axum::middleware::from_fn(normalize))
+            .layer(axum::middleware::from_fn_with_state(api, normalize))
             .layer(
                 TraceLayer::new_for_http()
                     .make_span_with(span)

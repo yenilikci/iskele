@@ -115,11 +115,26 @@ The document marks the endpoint as one that needs a token, and lists the 401 and
 - `/health`, which answers `ok`.
 - [Problem Details](https://www.rfc-editor.org/rfc/rfc9457) for every error, also for an unknown route, a crash or a time limit. JSON errors that you build yourself stay as they are.
 - The text of a server error goes to the log, never to the client.
+- While you develop, a warning in the log when an endpoint answers with a 4xx that is not in its document. It comes from a layer or from an extractor of axum itself.
 - An `x-request-id` in the response, in the error and in the log.
 - A time limit of 30 seconds. `timeout()` changes it.
 - A graceful shutdown on Ctrl-C and `SIGTERM`.
 
 `HOST` and `PORT` set the address, by default `127.0.0.1:3000`. In a container, set `HOST=0.0.0.0`.
+
+## The document as a file
+
+`App::openapi` gives you the document without a server. Write it to a file to generate a client from it, or commit the file to see in a review how the API changes:
+
+```rust,no_run
+# use iskele::prelude::*;
+# async fn hello() -> String { "hello".to_owned() }
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let app = App::new("My API", "1.0.0", Router::new().route("/hello", get(hello)));
+std::fs::write("openapi.json", serde_json::to_string_pretty(app.openapi())?)?;
+# Ok(())
+# }
+```
 
 ## With an existing axum project
 
@@ -149,9 +164,10 @@ See [its README](https://github.com/yenilikci/iskele/tree/main/cli) and [the exa
 ## Limits
 
 - The document is as exact as your error types. If two handlers share an enum, both list all its variants.
-- The extractors of axum itself, such as `axum::Json`, still work as input. They skip validation, and their errors are not in the document. Use the ones from `iskele::prelude`. The same goes for an error from a layer.
+- The extractors of axum itself, such as `axum::Json`, still work as input. They skip validation, and their errors are not in the document. Use the ones from `iskele::prelude`. The same goes for an error from a layer. A debug build logs a warning when that happens.
 - If the compiler says that `Handler` is not satisfied, look for an input type without `Validate`.
-- Error pointers follow `#[serde(rename_all)]`, but not a `#[serde(rename)]` to a different word.
+- Error pointers follow `#[serde(rename_all)]`, but not a `#[serde(rename)]` to a different word. For a field called `type`, write `r#type`.
+- An error in a map or a set points to the whole map or set.
 - `Auth` reads bearer tokens. For a cookie or an API key, write an extractor and document it with `iskele::document`.
 - There is no database layer, session store or job queue here. Use the crates you like.
 

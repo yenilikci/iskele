@@ -227,7 +227,7 @@ pub(crate) fn media_type(json_schema: schemars::Schema) -> MediaType {
     }
 }
 
-fn documented_codes(response: &aide::openapi::Response) -> Vec<String> {
+pub(crate) fn documented_codes(response: &aide::openapi::Response) -> Vec<String> {
     response
         .content
         .get(MEDIA_TYPE)

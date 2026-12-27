@@ -328,8 +328,9 @@ fn validate<T: Validate + JsonSchema>(value: &T) -> Result<(), ProblemDetails> {
 
 fn collect(errors: &ValidationErrors, schema: &Value, at: &str, fields: &mut Vec<FieldError>) {
     for (field, kind) in errors.errors() {
-        // `__all__` holds the rules of the struct itself.
-        let (at, schema) = if field == "__all__" {
+        // `__all__` holds the rules of the struct itself, and `_tmp_validator`
+        // the items of a list that is not in a field.
+        let (at, schema) = if matches!(field.as_ref(), "__all__" | "_tmp_validator") {
             (at.to_owned(), schema)
         } else {
             let (name, schema) = property(schema, field);
@@ -338,6 +339,23 @@ fn collect(errors: &ValidationErrors, schema: &Value, at: &str, fields: &mut Vec
         };
         match kind {
             ValidationErrorsKind::Struct(inner) => collect(inner, schema, &at, fields),
+            // In a map or a set the index is not the place in the body, so the
+            // error points to the whole of it.
+            ValidationErrorsKind::List(items)
+                if schema["additionalProperties"] != Value::Null
+                    || schema["uniqueItems"] == true =>
+            {
+                let mut inner = Vec::new();
+                for errors in items.values() {
+                    collect(errors, &Value::Null, "", &mut inner);
+                }
+                for mut field in inner {
+                    field.pointer.clone_from(&at);
+                    if !fields.contains(&field) {
+                        fields.push(field);
+                    }
+                }
+            }
             ValidationErrorsKind::List(items) => {
                 for (index, inner) in items {
                     collect(inner, &schema["items"], &format!("{at}/{index}"), fields);
