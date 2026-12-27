@@ -1,9 +1,12 @@
 //! The application: a router, its document and the defaults around them.
 
+use std::collections::HashSet;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aide::axum::ApiRouter;
+use aide::generate::in_context;
 use aide::openapi::{
     Info, OpenApi, Operation, Parameter, ReferenceOr, SchemaObject, SecurityScheme,
 };
@@ -14,6 +17,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse};
 use schemars::generate::SchemaSettings;
 use schemars::json_schema;
+use serde_json::Value;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::request_id::{
     MakeRequestUuid, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
@@ -57,7 +61,7 @@ impl App {
             },
             ..Default::default()
         };
-        let router = router.0.finish_api(&mut api);
+        let router = finish(router.0, &mut api);
         complete(&mut api);
         Self {
             router,
@@ -215,6 +219,53 @@ async fn shutdown() {
         () = terminate => {}
     }
     tracing::info!("shutting down");
+}
+
+/// Moves the routes and their schemas into the document.
+///
+/// `aide` gives the schemas of the whole thread to the first app. This one
+/// takes only its own, and leaves the others for the apps that come later.
+fn finish(router: ApiRouter, api: &mut OpenApi) -> axum::Router {
+    let generator = in_context(|context| context.schema.clone());
+    let router = router.finish_api(api);
+
+    let mut open = Vec::new();
+    if let Ok(paths) = serde_json::to_value(&api.paths) {
+        references(&paths, &mut open);
+    }
+    let Some(components) = &mut api.components else {
+        return router;
+    };
+    let mut used = HashSet::new();
+    while let Some(name) = open.pop() {
+        if let Some(schema) = components.schemas.get(&name)
+            && used.insert(name)
+        {
+            references(schema.json_schema.as_value(), &mut open);
+        }
+    }
+    let all = components.schemas.len();
+    components.schemas.retain(|name, _| used.contains(name));
+    if components.schemas.len() < all {
+        in_context(|context| context.schema = generator);
+    }
+    router
+}
+
+/// Collects the names of the schemas that a part of the document refers to.
+fn references(value: &Value, names: &mut Vec<String>) {
+    match value {
+        Value::Object(fields) => {
+            if let Some(Value::String(target)) = fields.get("$ref")
+                && let Some(name) = target.strip_prefix("#/components/schemas/")
+            {
+                names.push(name.to_owned());
+            }
+            fields.values().for_each(|value| references(value, names));
+        }
+        Value::Array(items) => items.iter().for_each(|value| references(value, names)),
+        _ => {}
+    }
 }
 
 /// What the layers of the app can do to every endpoint.

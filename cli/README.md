@@ -30,7 +30,7 @@ To add routes of your own, use `api::router().merge(my_routes)`. After a change 
 |---|---|
 | `varchar(200)`, `CHECK (stars BETWEEN 1 AND 5)`, `CHECK (length(title) > 0)` | validation rules, also in the document |
 | any other `CHECK` | 422, with the name of the rule as the code |
-| primary key | the path: `/books/{id}`, or `/loans/{book_id}/{reader}` if it has two columns |
+| primary key, or else a unique index without `null` | the path: `/books/{id}`, or `/loans/{book_id}/{reader}` if it has two columns |
 | index | a filter of the list for its first column, such as `/loans?reader=Ada` |
 | unique index | 409, such as `title_taken` |
 | foreign key | 422, such as `author_id_unknown`; 409 `in_use` when you delete a row that others refer to |
@@ -57,9 +57,10 @@ Each endpoint documents only the errors that its own columns can cause.
 ## Limits
 
 - Tested with PostgreSQL 14, 16, 17 and 18.
-- A table needs a primary key, without arrays or JSON.
+- A table needs a primary key, or a unique index on columns that are never `null`. It cannot have arrays, JSON or `bytea` in it.
 - A list is always in the order of the primary key, and a filter only finds equal values.
-- Not supported yet: `bytea`, domains, ranges, and arrays of enums. Leave such a column out with `--hide`.
+- `bytea` is Base64 in the API.
+- Not supported yet: domains, ranges, and arrays of enums or `bytea`. Leave such a column out with `--hide`.
 - Views and partitioned tables are not supported.
 - A `numeric` value can have at most 28 digits, because of `rust_decimal`.
 - An error that a trigger raises becomes a 500.

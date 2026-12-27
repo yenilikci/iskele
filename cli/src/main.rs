@@ -70,7 +70,9 @@ enum Error {
     Empty,
     #[error("the database has no ordinary table {0}")]
     NoTable(String),
-    #[error("{0} needs a primary key, and none of its columns can be an array or JSON")]
+    #[error(
+        "{0} needs a primary key, or a unique index on columns that are never `null`; an array, JSON or `bytea` cannot be in it"
+    )]
     NoKey(String),
     #[error(
         "{column} has the type {kind}, which is not supported yet; leave it out with `--hide {column}`"
@@ -245,7 +247,7 @@ fn crates(tables: &[Table]) -> String {
     ];
     let mut schemars = Vec::new();
     let mut lines = vec![
-        "  cargo add iskele validator thiserror".to_owned(),
+        "  cargo add iskele@0.2 validator thiserror".to_owned(),
         "  cargo add serde --features derive".to_owned(),
         "  cargo add tokio --features macros,rt-multi-thread".to_owned(),
     ];
@@ -283,8 +285,8 @@ fn crates(tables: &[Table]) -> String {
         lines.push("  cargo add serde_json".to_owned());
     }
     lines.push(match schemars.as_slice() {
-        [] => "  cargo add schemars@0.9".to_owned(),
-        features => format!("  cargo add schemars@0.9 --features {}", features.join(",")),
+        [] => "  cargo add schemars@1".to_owned(),
+        features => format!("  cargo add schemars@1 --features {}", features.join(",")),
     });
     lines.push(format!("  cargo add sqlx --features {}", sqlx.join(",")));
     lines.join("\n")

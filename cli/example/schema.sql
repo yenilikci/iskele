@@ -33,3 +33,13 @@ CREATE TABLE loans (
     PRIMARY KEY (book_id, reader)
 );
 CREATE INDEX ON loans (reader);
+
+-- No primary key: the unique index finds a row.
+CREATE TABLE covers (
+    book_id uuid NOT NULL REFERENCES books ON DELETE CASCADE,
+    side varchar(10) NOT NULL,
+    image bytea NOT NULL,
+    thumbnail bytea,
+    note varchar(100),
+    UNIQUE (book_id, side)
+);

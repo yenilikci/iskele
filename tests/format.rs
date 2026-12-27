@@ -279,6 +279,23 @@ async fn an_error_that_is_not_in_the_document_is_logged() {
     assert_eq!(log.matches(missing).count(), 2, "{log}");
 }
 
+#[test]
+fn two_apps_have_their_own_schemas() {
+    let old = Router::new().route("/shelves", post(shelves));
+    let new = Router::new().route("/sign-up", post(sign_up));
+    for (router, names) in [
+        (old, ["Address", "ProblemDetails", "Shelf"]),
+        (new, ["Address", "ProblemDetails", "SignUp"]),
+    ] {
+        let app = App::new("Test", "1", router);
+        let document = serde_json::to_value(app.openapi()).unwrap();
+        let schemas = document["components"]["schemas"].as_object().unwrap();
+        let mut found: Vec<_> = schemas.keys().collect();
+        found.sort();
+        assert_eq!(found, names);
+    }
+}
+
 #[tokio::test]
 async fn the_document_is_there_without_a_server() {
     let document = serde_json::to_value(app().openapi()).unwrap();

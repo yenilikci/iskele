@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+### Changed
+
+- **Breaking:** iskele uses `schemars` 1 instead of 0.9. Set `schemars = "1"` in your project. For this it depends on a preview of `aide` 0.16, which matters only if you use `iskele::aide`.
+- **Breaking:** Every endpoint lists the `500` of a crash and the `503` of the time limit. They replace the `default` response, which allowed any code, so that a typed client could not find a typo in one.
+- The warning about an error that is not in the document also covers server errors.
+
+### Fixed
+
+- Two apps in one program have their own schemas in their documents. The first one had the schemas of both.
+
+## iskele-cli 0.3.0 - 2026-12-27
+
+The generated code needs iskele 0.2 and `schemars` 1.
+
+### Added
+
+- Tables without a primary key, if a unique index on columns that are never `null` finds a row.
+- `bytea` columns, as Base64.
+
 ## [0.1.4] - 2026-12-27
 
 ### Added

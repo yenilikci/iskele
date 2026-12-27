@@ -268,6 +268,7 @@ fn row(out: &mut String, table: &Table, names: &Names) {
             line!(out, "#[serde(rename = {:?})]", column.name);
             line!(out, "#[sqlx(rename = {:?})]", column.name);
         }
+        encoding(out, column);
         let mut kind = rust_type(&column.kind);
         if column.nullable {
             kind = format!("Option<{kind}>");
@@ -389,7 +390,15 @@ fn changed_row(out: &mut String, table: &Table, names: &Names) {
     line!(out, "}}");
 }
 
+/// Says in the document that a text is Base64.
+fn encoding(out: &mut String, column: &Column) {
+    if column.kind == Kind::Bytes {
+        line!(out, "#[schemars(extend(\"contentEncoding\" = \"base64\"))]");
+    }
+}
+
 fn input_attributes(out: &mut String, column: &Column) {
+    encoding(out, column);
     if snake(&column.name) != column.name {
         line!(out, "#[serde(rename = {:?})]", column.name);
     }
@@ -798,7 +807,7 @@ fn write_failures(table: &Table, names: &Names, columns: &[&Column]) -> Vec<Fail
 /// Whether the Rust type has values that PostgreSQL refuses.
 fn can_misfit(kind: &Kind) -> bool {
     match kind {
-        Kind::Text | Kind::Numeric | Kind::Json | Kind::Jsonb => true,
+        Kind::Text | Kind::Numeric | Kind::Json | Kind::Jsonb | Kind::Bytes => true,
         Kind::Array(element) => can_misfit(element),
         _ => false,
     }
@@ -905,12 +914,22 @@ fn doc(out: &mut String, text: &str) {
 }
 
 fn selected(table: &Table) -> String {
-    wrapped(table.columns.iter().map(|column| column.sql.as_str()))
+    let select = |column: &Column| match column.kind {
+        // `encode` breaks the text into lines.
+        Kind::Bytes => format!(
+            "replace(encode({0}, 'base64'), chr(10), '') AS {0}",
+            column.sql
+        ),
+        _ => column.sql.clone(),
+    };
+    let columns: Vec<_> = table.columns.iter().map(select).collect();
+    wrapped(columns.iter().map(String::as_str))
 }
 
 fn parameter(index: usize, column: &Column) -> String {
     match &column.cast {
         Some(cast) => format!("${index}::{cast}"),
+        None if column.kind == Kind::Bytes => format!("decode(${index}, 'base64')"),
         None => format!("${index}"),
     }
 }
@@ -995,7 +1014,7 @@ fn rust_type(kind: &Kind) -> String {
         Kind::I64 => "i64",
         Kind::F32 => "f32",
         Kind::F64 => "f64",
-        Kind::Text => "String",
+        Kind::Text | Kind::Bytes => "String",
         Kind::Uuid => "uuid::Uuid",
         Kind::Timestamptz => "chrono::DateTime<chrono::Utc>",
         Kind::Timestamp => "chrono::NaiveDateTime",

@@ -13,7 +13,7 @@ pub(crate) struct Table {
     /// The name as SQL needs it, with the schema.
     pub(crate) sql: String,
     pub(crate) comment: Option<String>,
-    /// The names of the primary key columns.
+    /// The names of the columns that find one row.
     pub(crate) key: Vec<String>,
     pub(crate) columns: Vec<Column>,
     pub(crate) constraints: Vec<Constraint>,
@@ -65,6 +65,8 @@ pub(crate) enum Kind {
     Numeric,
     Json,
     Jsonb,
+    /// Base64 in the API.
+    Bytes,
     Enum(EnumType),
     Array(Box<Kind>),
 }
@@ -72,7 +74,10 @@ pub(crate) enum Kind {
 impl Kind {
     /// Whether a value fits into a URL.
     pub(crate) fn is_simple(&self) -> bool {
-        !matches!(self, Self::Array(_) | Self::Json | Self::Jsonb)
+        !matches!(
+            self,
+            Self::Array(_) | Self::Json | Self::Jsonb | Self::Bytes
+        )
     }
 }
 
@@ -168,9 +173,8 @@ pub(crate) async fn table(
         .map(|column| self::column(column, full_name))
         .collect::<Result<Vec<_>, _>>()?;
     let mut constraints = unique_indexes(db, oid).await?;
-    let key = match constraints.iter().find(|(_, primary)| *primary) {
-        Some((key, _)) => key.columns.clone(),
-        None => return Err(Error::NoKey(sql)),
+    let Some(key) = key(&constraints, &columns) else {
+        return Err(Error::NoKey(sql));
     };
     if let Some(key) = key.iter().find(|key| hidden.contains(key)) {
         return Err(Error::HiddenKey(format!("{full_name}.{key}")));
@@ -276,7 +280,9 @@ async fn raw_columns(db: &mut PgConnection, oid: i64) -> Result<Vec<RawColumn>, 
 
 fn column(row: RawColumn, table: &str) -> Result<Column, Error> {
     let kind = match &row.element {
-        Some(element) => scalar(element).map(|kind| Kind::Array(Box::new(kind))),
+        Some(element) => scalar(element)
+            .filter(|kind| *kind != Kind::Bytes)
+            .map(|kind| Kind::Array(Box::new(kind))),
         None if !row.labels.is_empty() => Some(Kind::Enum(EnumType {
             sql: row
                 .type_sql
@@ -332,6 +338,7 @@ fn scalar(name: &str) -> Option<Kind> {
         "numeric" => Kind::Numeric,
         "json" => Kind::Json,
         "jsonb" => Kind::Jsonb,
+        "bytea" => Kind::Bytes,
         _ => return None,
     })
 }
@@ -349,6 +356,25 @@ fn set_by_database(default: &str) -> bool {
         "transaction_timestamp()",
     ];
     CLOCKS.contains(&default) || default.starts_with("nextval(")
+}
+
+/// The columns that find one row. Without a primary key, a unique index does
+/// the same if its columns are never `null`.
+fn key(indexes: &[(Constraint, bool)], columns: &[Column]) -> Option<Vec<String>> {
+    let fits = |name: &String| {
+        let column = columns.iter().find(|column| column.name == *name);
+        column.is_some_and(|column| !column.nullable && column.kind.is_simple())
+    };
+    let primary = indexes.iter().find(|(_, primary)| *primary);
+    let (key, _) = primary.or_else(|| {
+        indexes
+            .iter()
+            .filter(|(index, _)| {
+                matches!(index.rule, Rule::Unique) && index.columns.iter().all(fits)
+            })
+            .min_by_key(|(index, _)| index.columns.len())
+    })?;
+    Some(key.columns.clone())
 }
 
 /// The unique indexes, and whether each is the primary key.
