@@ -44,6 +44,8 @@
 //! - [`Auth`] is the user of a bearer token. [`Authenticate`] finds that user.
 //! - [`Problem`] is the trait of errors. Derive it.
 //! - [`App`] adds the docs page, the error format, logs and a graceful shutdown.
+//! - `testing::Contract` tests that your document lists exactly the errors that
+//!   happen. It needs the cargo feature `testing`.
 //!
 //! To write an extractor that documents its own errors, see [`document`].
 
@@ -54,6 +56,8 @@ mod normalize;
 mod problem;
 mod route;
 mod strict;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use aide;
 pub use app::App;

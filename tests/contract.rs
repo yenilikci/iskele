@@ -1,154 +1,111 @@
 //! The promise of the crate: the document of an endpoint lists exactly the
 //! errors that the endpoint returns.
 
-use std::collections::BTreeSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use iskele::axum::body::{Body, to_bytes};
-use iskele::axum::http::Request;
-use iskele::axum::{self, response::Response};
-use serde_json::{Value, json};
+use iskele::axum::{self, body::Body, http::Request, http::StatusCode};
+use iskele::prelude::*;
+use iskele::testing::Contract;
+use serde_json::json;
 use tower::ServiceExt;
 
 #[path = "../examples/books/api.rs"]
 mod api;
 
-/// Method, path, status and code.
-type Failure = (String, String, u16, String);
-
-struct Client(axum::Router);
-
-impl Client {
-    async fn send(&self, request: Request<Body>) -> Response {
-        self.0.clone().oneshot(request).await.unwrap()
-    }
-
-    /// Sends a request that must fail, and returns how it failed.
-    async fn fail(&self, method: &str, route: &str, uri: &str, call: Call) -> Failure {
-        let mut request = Request::builder().method(method).uri(uri);
-        if call.token {
-            request = request.header("authorization", "Bearer demo");
-        }
-        if let Some(content_type) = call.content_type {
-            request = request.header("content-type", content_type);
-        }
-        let response = self.send(request.body(call.body.into()).unwrap()).await;
-
-        let status = response.status().as_u16();
-        assert_eq!(
-            response.headers()["content-type"],
-            "application/problem+json"
-        );
-        let body = body(response).await;
-        assert_eq!(body["status"], status);
-        let code = body["code"].as_str().unwrap().to_owned();
-        (method.to_lowercase(), route.to_owned(), status, code)
-    }
-}
-
-struct Call {
-    token: bool,
-    content_type: Option<&'static str>,
-    body: String,
-}
-
-fn json_call(body: &impl ToString) -> Call {
-    Call {
-        token: true,
-        content_type: Some("application/json"),
-        body: body.to_string(),
-    }
-}
-
-fn empty(token: bool) -> Call {
-    Call {
-        token,
-        content_type: None,
-        body: String::new(),
-    }
-}
-
-async fn body(response: Response) -> Value {
-    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-    serde_json::from_slice(&bytes).unwrap()
-}
-
-fn documented(document: &Value) -> BTreeSet<Failure> {
-    let mut failures = BTreeSet::new();
-    for (path, item) in document["paths"].as_object().unwrap() {
-        for (method, operation) in item.as_object().unwrap() {
-            for (status, response) in operation["responses"].as_object().unwrap() {
-                let codes = &response["content"]["application/problem+json"]["schema"]["allOf"][1]
-                    ["properties"]["code"]["enum"];
-                for code in codes.as_array().into_iter().flatten() {
-                    // A crash and the time limit, which every endpoint has.
-                    if ["internal_server_error", "service_unavailable"]
-                        .iter()
-                        .any(|own| code == own)
-                    {
-                        continue;
-                    }
-                    failures.insert((
-                        method.clone(),
-                        path.clone(),
-                        status.parse().unwrap(),
-                        code.as_str().unwrap().to_owned(),
-                    ));
-                }
-            }
-        }
-    }
-    failures
+/// Sends a request with a token and a JSON body, and returns the status.
+async fn send(api: &axum::Router, method: &str, uri: &str, body: &str) -> StatusCode {
+    let request = Request::builder().method(method).uri(uri);
+    let request = request
+        .header("authorization", "Bearer demo")
+        .header("content-type", "application/json");
+    let request = request.body(Body::from(body.to_owned())).unwrap();
+    api.clone().oneshot(request).await.unwrap().status()
 }
 
 #[tokio::test]
 async fn the_document_lists_exactly_the_errors_that_happen() {
-    let client = Client(api::app().into_router());
-    let books = "/books";
-    let book = "/books/{id}";
-    let new = |title: &str| json_call(&json!({ "title": title, "pageCount": 100 }));
+    let mut contract = Contract::default();
+    let api = contract.watch(api::app());
+    let book = |title: &str| json!({ "title": title, "pageCount": 100 }).to_string();
 
-    let mut seen = BTreeSet::from([
-        client
-            .fail("GET", books, "/books?limit=x", empty(false))
-            .await,
-        client
-            .fail("GET", books, "/books?limit=0", empty(false))
-            .await,
-        client.fail("GET", book, "/books/x", empty(false)).await,
-        client.fail("GET", book, "/books/7", empty(false)).await,
-        client.fail("DELETE", book, "/books/1", empty(false)).await,
-        client.fail("DELETE", book, "/books/x", empty(true)).await,
-        client.fail("DELETE", book, "/books/7", empty(true)).await,
-        client.fail("POST", books, books, empty(false)).await,
-        client.fail("POST", books, books, empty(true)).await,
-        client.fail("POST", books, books, json_call(&"{")).await,
-        client.fail("POST", books, books, json_call(&"{}")).await,
-        client.fail("POST", books, books, new("")).await,
-        client
-            .fail("POST", books, books, new(&"x".repeat(3_000_000)))
-            .await,
-    ]);
-    for number in 0..100 {
-        let request = Request::post(books)
-            .header("authorization", "Bearer demo")
-            .header("content-type", "application/json")
-            .body(new(&number.to_string()).body.into())
-            .unwrap();
-        assert_eq!(client.send(request).await.status(), 201);
+    for (method, uri) in [("DELETE", "/books/1"), ("POST", "/books")] {
+        let no_token = Request::builder().method(method).uri(uri);
+        let no_token = no_token.body(Body::empty()).unwrap();
+        assert_eq!(api.clone().oneshot(no_token).await.unwrap().status(), 401);
     }
-    seen.insert(client.fail("POST", books, books, new("0")).await);
-    seen.insert(client.fail("POST", books, books, new("one more")).await);
+    let no_type = Request::post("/books").header("authorization", "Bearer demo");
+    let no_type = no_type.body(Body::empty()).unwrap();
+    assert_eq!(api.clone().oneshot(no_type).await.unwrap().status(), 415);
 
-    let request = Request::get("/openapi.json").body(Body::empty()).unwrap();
-    let document = body(client.send(request).await).await;
-    assert_eq!(documented(&document), seen);
+    for (method, uri, body, status) in [
+        ("GET", "/books?limit=x", String::new(), 400),
+        ("GET", "/books?limit=0", String::new(), 422),
+        ("GET", "/books/x", String::new(), 400),
+        ("GET", "/books/7", String::new(), 404),
+        ("DELETE", "/books/x", String::new(), 400),
+        ("DELETE", "/books/7", String::new(), 404),
+        ("POST", "/books", "{".to_owned(), 400),
+        ("POST", "/books", "{}".to_owned(), 422),
+        ("POST", "/books", book(""), 422),
+        ("POST", "/books", book(&"x".repeat(3_000_000)), 413),
+    ] {
+        let answer = send(&api, method, uri, &body).await;
+        assert_eq!(answer, status, "{method} {uri}");
+    }
+    for number in 0..100 {
+        let created = send(&api, "POST", "/books", &book(&number.to_string())).await;
+        assert_eq!(created, 201);
+    }
+    assert_eq!(send(&api, "POST", "/books", &book("0")).await, 409);
+    assert_eq!(send(&api, "POST", "/books", &book("one more")).await, 422);
+
+    contract.assert_complete();
+}
+
+#[derive(Debug, thiserror::Error, Problem)]
+enum Rare {
+    #[error("never")]
+    #[problem(status = 409, code = "never")]
+    Never,
+}
+
+/// The document has an error that this never returns, and not the one of `axum::Json`.
+async fn wrong(_: axum::Json<u8>) -> Result<String, Rare> {
+    if false {
+        Err(Rare::Never)
+    } else {
+        Ok(String::new())
+    }
+}
+
+#[tokio::test]
+async fn a_difference_is_named() {
+    let report = |contract: &Contract| {
+        let check = catch_unwind(AssertUnwindSafe(|| contract.assert_complete()));
+        *check.unwrap_err().downcast::<String>().unwrap()
+    };
+    let raw = axum::Router::new().route("/raw", axum::routing::post(|_: axum::Json<u8>| async {}));
+    let router = Router::new().route("/wrong/{id}", post(wrong)).merge(raw);
+    let mut contract = Contract::default();
+    let api = contract.watch(App::new("Test", "1", router));
+    for uri in ["/wrong/1", "/raw", "/nowhere"] {
+        assert!(send(&api, "POST", uri, "{").await.is_client_error());
+    }
+
+    let never = "POST /wrong/{id}: 409 never";
+    let unknown =
+        "\nPOST /wrong/{id}: 422 unprocessable_entity happened, but is not in the document";
+    assert_eq!(
+        report(&contract),
+        format!("\n{never} is in the document, but never happened{unknown}")
+    );
+    contract.skip(never);
+    assert_eq!(report(&contract), unknown);
 }
 
 #[tokio::test]
 async fn the_document_describes_the_requests() {
-    let client = Client(api::app().into_router());
-    let request = Request::get("/openapi.json").body(Body::empty()).unwrap();
-    let document = body(client.send(request).await).await;
+    let document = serde_json::to_value(api::app().openapi()).unwrap();
 
     let create = &document["paths"]["/books"]["post"];
     assert_eq!(create["summary"], "Create book");

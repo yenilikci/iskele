@@ -13,6 +13,10 @@ use syn::{
 /// Every variant needs `#[problem(status = ..., code = "...")]`. The status is
 /// 400 to 599. The variant's doc comment becomes the description in the
 /// OpenAPI document.
+///
+/// The client does not see the text of a server error, because it can hold
+/// secrets. Add `show_detail` to a variant whose text is safe to show:
+/// `#[problem(status = 502, code = "...", show_detail)]`.
 #[proc_macro_derive(Problem, attributes(problem))]
 pub fn derive_problem(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -35,11 +39,23 @@ fn expand(input: &DeriveInput) -> syn::Result<Tokens> {
         ));
     }
 
-    let cases = data
-        .variants
-        .iter()
-        .map(case)
-        .collect::<syn::Result<Vec<_>>>()?;
+    let mut cases = Vec::new();
+    let mut shown = Vec::new();
+    for variant in &data.variants {
+        let (case, show_detail) = case(variant)?;
+        cases.push(case);
+        if show_detail {
+            shown.push(&variant.ident);
+        }
+    }
+    let shows_detail = (!shown.is_empty()).then(|| {
+        quote! {
+            fn shows_detail(&self) -> bool {
+                ::iskele::Problem::case(self).status < 500
+                    || ::std::matches!(self, #(Self::#shown { .. })|*)
+            }
+        }
+    });
     let variants = data.variants.iter().map(|variant| &variant.ident);
     let name = &input.ident;
     let (generics, type_generics, where_clause) = input.generics.split_for_impl();
@@ -56,6 +72,8 @@ fn expand(input: &DeriveInput) -> syn::Result<Tokens> {
                     #(Self::#variants { .. } => #cases,)*
                 }
             }
+
+            #shows_detail
         }
 
         #[automatically_derived]
@@ -83,10 +101,11 @@ fn expand(input: &DeriveInput) -> syn::Result<Tokens> {
     })
 }
 
-/// The `Case` expression of one variant.
-fn case(variant: &Variant) -> syn::Result<Tokens> {
+/// The `Case` expression of one variant, and whether it has `show_detail`.
+fn case(variant: &Variant) -> syn::Result<(Tokens, bool)> {
     let mut status: Option<LitInt> = None;
     let mut code: Option<LitStr> = None;
+    let mut show_detail = false;
     for attr in &variant.attrs {
         if !attr.path().is_ident("problem") {
             continue;
@@ -98,8 +117,11 @@ fn case(variant: &Variant) -> syn::Result<Tokens> {
             } else if meta.path.is_ident("code") {
                 code = Some(meta.value()?.parse()?);
                 Ok(())
+            } else if meta.path.is_ident("show_detail") {
+                show_detail = true;
+                Ok(())
             } else {
-                Err(meta.error("expected `status` or `code`"))
+                Err(meta.error("expected `status`, `code` or `show_detail`"))
             }
         })?;
     }
@@ -121,9 +143,10 @@ fn case(variant: &Variant) -> syn::Result<Tokens> {
     }
 
     let description = doc_comment(variant);
-    Ok(quote! {
+    let case = quote! {
         ::iskele::Case { status: #status, code: #code, description: #description }
-    })
+    };
+    Ok((case, show_detail))
 }
 
 fn doc_comment(variant: &Variant) -> String {

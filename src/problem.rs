@@ -1,10 +1,12 @@
 //! Problem Details bodies (RFC 9457) and the errors that produce them.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::fmt::Write;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write};
 
-use aide::openapi::{MediaType, Operation, ReferenceOr, SchemaObject, StatusCode as DocStatus};
+use aide::openapi::{
+    MediaType, OpenApi, Operation, ReferenceOr, SchemaObject, StatusCode as DocStatus,
+};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use schemars::{JsonSchema, json_schema};
@@ -26,7 +28,7 @@ pub struct ProblemDetails {
     pub status: u16,
     /// A stable name of the error, for programs.
     pub code: Cow<'static, str>,
-    /// What went wrong this time, for people. Absent on server errors.
+    /// What went wrong this time, for people. Most server errors do not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     /// The `x-request-id` of the request, to find it in the logs.
@@ -137,6 +139,14 @@ pub trait Problem: std::error::Error + Sized + 'static {
 
     /// The case of this value.
     fn case(&self) -> Case;
+
+    /// Whether the client sees the text of this value.
+    ///
+    /// By default it does not see the one of a server error, which can hold
+    /// secrets. The derive has `show_detail` for a variant that is safe to show.
+    fn shows_detail(&self) -> bool {
+        self.case().status < 500
+    }
 }
 
 /// For the places that ask for an error type where nothing can fail.
@@ -152,18 +162,20 @@ impl Problem for std::convert::Infallible {
 
 /// Turns an error into a response.
 ///
-/// On a server error the text goes to the log and not to the client.
+/// The text of a server error goes to the log. The client does not see it,
+/// unless [`Problem::shows_detail`] says so.
 pub fn respond<E: Problem>(error: &E) -> Response {
     let case = error.case();
     let status = StatusCode::from_u16(case.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let problem = ProblemDetails::new(status, case.code);
+    let mut problem = ProblemDetails::new(status, case.code);
+    if error.shows_detail() {
+        problem = problem.detail(error.to_string());
+    }
     if status.is_server_error() {
         let error: &(dyn std::error::Error + 'static) = error;
         tracing::error!(error, code = case.code, "request failed");
-        problem.into_response()
-    } else {
-        problem.detail(error.to_string()).into_response()
     }
+    problem.into_response()
 }
 
 /// Adds error cases to the document of an operation.
@@ -227,7 +239,74 @@ pub(crate) fn media_type(json_schema: schemars::Schema) -> MediaType {
     }
 }
 
-pub(crate) fn documented_codes(response: &aide::openapi::Response) -> Vec<String> {
+/// One way in which an endpoint fails.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Failure {
+    pub(crate) path: String,
+    pub(crate) method: String,
+    pub(crate) status: u16,
+    pub(crate) code: String,
+}
+
+pub(crate) type Failures = BTreeSet<Failure>;
+
+impl Failure {
+    pub(crate) fn new(method: String, path: String, problem: &ProblemDetails) -> Self {
+        Self {
+            path,
+            method,
+            status: problem.status,
+            code: problem.code.clone().into_owned(),
+        }
+    }
+
+    /// Whether the endpoint is in the document, but not this error of it. Such
+    /// an error comes from a layer or from an extractor of axum itself.
+    pub(crate) fn is_missing(&self, documented: &Failures) -> bool {
+        // Every endpoint in the document has errors, at least the ones of the app.
+        let same = |other: &Self| (&other.path, &other.method) == (&self.path, &self.method);
+        !documented.contains(self) && documented.iter().any(same)
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            path,
+            method,
+            status,
+            code,
+        } = self;
+        write!(f, "{method} {path}: {status} {code}")
+    }
+}
+
+/// All errors in a document.
+pub(crate) fn documented(api: &OpenApi) -> Failures {
+    let mut failures = Failures::new();
+    let paths = api.paths.iter().flat_map(|paths| &paths.paths);
+    for (path, item) in paths {
+        let ReferenceOr::Item(item) = item else {
+            continue;
+        };
+        for (method, operation) in item.iter() {
+            let responses = operation.responses.iter().flat_map(|r| &r.responses);
+            for (status, response) in responses {
+                if let (DocStatus::Code(status), ReferenceOr::Item(response)) = (status, response) {
+                    failures.extend(documented_codes(response).into_iter().map(|code| Failure {
+                        path: path.clone(),
+                        method: method.to_uppercase(),
+                        status: *status,
+                        code,
+                    }));
+                }
+            }
+        }
+    }
+    failures
+}
+
+fn documented_codes(response: &aide::openapi::Response) -> Vec<String> {
     response
         .content
         .get(MEDIA_TYPE)

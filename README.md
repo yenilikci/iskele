@@ -114,7 +114,7 @@ The document marks the endpoint as one that needs a token, and lists the 401 and
 - `/docs` and `/openapi.json`. `no_docs()` leaves them out.
 - `/health`, which answers `ok`.
 - [Problem Details](https://www.rfc-editor.org/rfc/rfc9457) for every error, also for an unknown route, a crash or a time limit. JSON errors that you build yourself stay as they are.
-- The text of a server error goes to the log, never to the client.
+- The text of a server error goes to the log and not to the client. `show_detail` in `#[problem(...)]` shows it, for one variant.
 - While you develop, a warning in the log when an endpoint answers with an error that is not in its document. It comes from a layer or from an extractor of axum itself.
 - An `x-request-id` in the response, in the error and in the log.
 - A time limit of 30 seconds. `timeout()` changes it.
@@ -146,6 +146,18 @@ if (error?.code === "title_taken") rename();
 if (error?.code === "title_takne") rename(); // does not compile
 ```
 
+## Test the document
+
+The cargo feature `testing` has the test that iskele uses for itself. Your tests send requests as they like, and `Contract` compares the errors:
+
+```rust,ignore
+let mut contract = Contract::default();
+let api = contract.watch(app()); // an axum::Router
+// ... send requests to `api` ...
+contract.assert_complete();
+// POST /books: 409 title_taken is in the document, but never happened
+```
+
 ## With an existing axum project
 
 An `App` turns into a plain `axum::Router`, so you can start with one endpoint:
@@ -159,6 +171,33 @@ let router = old_router.nest("/v2", v2.into_router());
 ```
 
 It also works the other way around: `Router::merge` takes an `axum::Router`. Those routes are not in the document. Tower layers go in `Router::layer`.
+
+If your project already has an error type, say which part of it an endpoint can return. `?` does the rest:
+
+```rust
+# use iskele::prelude::*;
+# #[derive(Debug, thiserror::Error)]
+# #[error("the search engine answered {status}")]
+# struct Error { status: u16 }
+#[derive(Debug, thiserror::Error, Problem)]
+enum SearchError {
+    #[error(transparent)]
+    #[problem(status = 404, code = "index_not_found")]
+    NoIndex(Error),
+    #[error(transparent)]
+    #[problem(status = 500, code = "search_failed")]
+    Failed(Error),
+}
+
+impl From<Error> for SearchError {
+    fn from(error: Error) -> Self {
+        match error.status {
+            404 => Self::NoIndex(error),
+            _ => Self::Failed(error),
+        }
+    }
+}
+```
 
 ## From an existing PostgreSQL database
 

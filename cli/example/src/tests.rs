@@ -1,16 +1,12 @@
 //! Runs the generated API against a real database, which has the tables of `schema.sql`.
 
-use std::collections::BTreeSet;
-
 use iskele::axum::Router;
 use iskele::axum::body::{Body, to_bytes};
 use iskele::axum::http::Request;
+use iskele::testing::Contract;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
-
-/// Method, path, status and code.
-type Failure = (String, String, u16, String);
 
 const COVER: &str = "/covers/{book_id}/{side}";
 const LOAN: &str = "/loans/{book_id}/{reader}";
@@ -55,17 +51,11 @@ async fn author(app: &Router) -> Value {
 #[tokio::test]
 #[ignore = "needs a database, see scripts/check.sh"]
 async fn the_document_lists_exactly_the_errors_that_happen() {
-    let app = crate::app(pool().await).into_router();
+    let mut contract = Contract::default();
+    let app = contract.watch(crate::app(pool().await));
     let broken = pool().await;
     broken.close().await;
-    let broken = crate::app(broken).into_router();
-    let mut seen: BTreeSet<Failure> = BTreeSet::new();
-    let mut fail = |method: &str, route: &str, (status, body): (u16, Value)| {
-        assert!(status >= 400, "{method} {route}: {body}");
-        let code = body["code"].as_str().unwrap().to_owned();
-        seen.insert((method.to_lowercase(), route.to_owned(), status, code));
-    };
-
+    let broken = contract.watch(crate::app(broken));
     let ada = author(&app).await;
     let book = json!({ "author_id": ada["id"], "title": "Notes", "price": 10 });
     let (status, notes) = send(&app, "POST", "/books", book.clone()).await;
@@ -97,25 +87,18 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
             ("PATCH", one, uri),
             ("DELETE", one, uri),
         ] {
-            for answer in usual_failures(&app, &broken, method, route, uri).await {
-                fail(method, route, answer);
-            }
+            usual_failures(&app, &broken, method, route, uri).await;
         }
     }
 
     for method in ["GET", "PATCH", "DELETE"] {
-        let answer = send(&app, method, "/authors/0", json!({})).await;
-        fail(method, "/authors/{id}", answer);
-        let answer = send(&app, method, &format!("/books/{NOWHERE}"), json!({})).await;
-        fail(method, "/books/{id}", answer);
-        let answer = send(&app, method, &format!("{loan_uri}x"), json!({})).await;
-        fail(method, LOAN, answer);
-        let answer = send(&app, method, &format!("{cover_uri}x"), json!({})).await;
-        fail(method, COVER, answer);
+        send(&app, method, "/authors/0", json!({})).await;
+        send(&app, method, &format!("/books/{NOWHERE}"), json!({})).await;
+        send(&app, method, &format!("{loan_uri}x"), json!({})).await;
+        send(&app, method, &format!("{cover_uri}x"), json!({})).await;
     }
 
-    let answer = send(&app, "PATCH", &cover_uri, json!({ "thumbnail": "?" })).await;
-    fail("PATCH", COVER, answer);
+    send(&app, "PATCH", &cover_uri, json!({ "thumbnail": "?" })).await;
 
     for (route, row, field, value) in [
         ("/loans", &loan, "due", json!("2030-01-01")), // as it is, so the key is taken
@@ -127,22 +110,18 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
     ] {
         let mut body = row.clone();
         body[field] = value;
-        fail("POST", route, send(&app, "POST", route, body).await);
+        send(&app, "POST", route, body).await;
     }
-    let answer = send(&app, "PATCH", &loan_uri, json!({ "note": "\0" })).await;
-    fail("PATCH", LOAN, answer);
+    send(&app, "PATCH", &loan_uri, json!({ "note": "\0" })).await;
 
     let bob = author(&app).await;
     let bob_uri = format!("/authors/{}", bob["id"]);
     for name in [ada["name"].clone(), json!("\0")] {
         let body = json!({ "name": name });
-        let answer = send(&app, "POST", "/authors", body.clone()).await;
-        fail("POST", "/authors", answer);
-        let answer = send(&app, "PATCH", &bob_uri, body).await;
-        fail("PATCH", "/authors/{id}", answer);
+        send(&app, "POST", "/authors", body.clone()).await;
+        send(&app, "PATCH", &bob_uri, body).await;
     }
-    let answer = send(&app, "DELETE", &author_uri, json!({})).await;
-    fail("DELETE", "/authors/{id}", answer);
+    send(&app, "DELETE", &author_uri, json!({})).await;
 
     for (field, value) in [
         ("title", json!("More notes")),
@@ -153,92 +132,52 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
     ] {
         let mut body = book.clone();
         body[field] = value.clone();
-        fail("POST", "/books", send(&app, "POST", "/books", body).await);
-        let answer = send(&app, "PATCH", &book_uri, json!({ field: value })).await;
-        fail("PATCH", "/books/{id}", answer);
+        send(&app, "POST", "/books", body).await;
+        send(&app, "PATCH", &book_uri, json!({ field: value })).await;
     }
 
-    let (_, document) = send(&app, "GET", "/openapi.json", json!({})).await;
-    let documented = documented(&document);
-    assert_eq!(documented, seen);
-    assert!(documented.len() > 50);
+    contract.assert_complete();
 }
 
 /// How every endpoint fails: without a token, without a database, and so on.
-async fn usual_failures(
-    app: &Router,
-    broken: &Router,
-    method: &str,
-    route: &str,
-    uri: &str,
-) -> Vec<(u16, Value)> {
-    let mut answers = Vec::new();
+async fn usual_failures(app: &Router, broken: &Router, method: &str, route: &str, uri: &str) {
     let request = || Request::builder().method(method).uri(uri);
     let token = || request().header("authorization", "Bearer demo");
     let no_token = request().body(Body::empty()).unwrap();
-    answers.push(answer(app, no_token).await);
+    answer(app, no_token).await;
     let valid = json!({
         "name": "Ada", "author_id": 1, "title": "Notes", "price": 10,
         "book_id": NOWHERE, "reader": "Ada", "due": "2030-01-01",
         "side": "back", "image": "AAEC",
     });
-    answers.push(send(broken, method, uri, valid.clone()).await);
+    send(broken, method, uri, valid.clone()).await;
 
     if matches!(method, "POST" | "PATCH") {
         let no_type = token().body(Body::empty()).unwrap();
-        answers.push(answer(app, no_type).await);
+        answer(app, no_type).await;
         let not_json = token().header("content-type", "application/json");
         let not_json = not_json.body(Body::from("{")).unwrap();
-        answers.push(answer(app, not_json).await);
+        answer(app, not_json).await;
         let long = json!({ "name": "x".repeat(3_000_000) });
-        answers.push(send(app, method, uri, long).await);
+        send(app, method, uri, long).await;
         let wrong_type = json!({ "name": 1, "title": 1, "due": 1, "image": 1 });
-        answers.push(send(app, method, uri, wrong_type).await);
+        send(app, method, uri, wrong_type).await;
         let mut invalid = valid.clone();
         invalid["name"] = json!("");
         invalid["title"] = json!("");
         invalid["note"] = json!("x".repeat(101));
-        answers.push(send(app, method, uri, invalid).await);
+        send(app, method, uri, invalid).await;
     }
     if route.ends_with('}') {
         let bad = route.replace("{reader}", "Ada").replace("{side}", "front");
         let bad = bad.replace("{id}", "x").replace("{book_id}", "x");
-        answers.push(send(app, method, &bad, json!({})).await);
+        send(app, method, &bad, json!({})).await;
     } else if method == "GET" {
         for query in ["limit=x", "limit=0"] {
             let uri = format!("{uri}?{query}");
-            answers.push(send(app, method, &uri, json!({})).await);
+            send(app, method, &uri, json!({})).await;
         }
     }
-    answers
-}
-
-fn documented(document: &Value) -> BTreeSet<Failure> {
-    let mut failures = BTreeSet::new();
-    for (path, item) in document["paths"].as_object().unwrap() {
-        for (method, operation) in item.as_object().unwrap() {
-            for (status, response) in operation["responses"].as_object().unwrap() {
-                let codes = &response["content"]["application/problem+json"]["schema"]["allOf"][1]
-                    ["properties"]["code"]["enum"];
-                for code in codes.as_array().into_iter().flatten() {
-                    // A crash and the time limit, which every endpoint has.
-                    if ["internal_server_error", "service_unavailable"]
-                        .iter()
-                        .any(|own| code == own)
-                    {
-                        continue;
-                    }
-                    failures.insert((
-                        method.clone(),
-                        path.clone(),
-                        status.parse().unwrap(),
-                        code.as_str().unwrap().to_owned(),
-                    ));
-                }
-            }
-        }
-    }
-    failures
 }
 
 #[tokio::test]

@@ -22,4 +22,5 @@ validator = { version = "0.21", features = ["derive"] }
 workspace = true
 
 [dev-dependencies]
+iskele = { path = "../..", features = ["testing"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }

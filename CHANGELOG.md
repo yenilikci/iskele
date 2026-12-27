@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-27
+
+### Added
+
+- The cargo feature `testing` with `Contract`: a test that the errors in your document are the errors that happen.
+- `show_detail` in `#[problem(...)]` shows the text of one server error to the client. The others stay in the log.
+
+### Fixed
+
+- The document of an app that is nested in another router says so in `servers`. Its paths looked as if they started at the root, so the docs page and generated clients called the wrong address.
+
 ## [0.2.0] - 2026-12-27
 
 ### Changed

@@ -20,6 +20,9 @@ enum StorageError {
     #[error("cannot connect with {SECRET}")]
     #[problem(status = 500, code = "storage")]
     Offline,
+    #[error("the disk is full")]
+    #[problem(status = 507, code = "full", show_detail)]
+    Full,
 }
 
 #[derive(Deserialize, JsonSchema, Validate)]
@@ -62,6 +65,10 @@ struct Shelf {
 
 async fn storage() -> Result<String, StorageError> {
     Err(StorageError::Offline)
+}
+
+async fn full() -> Result<String, StorageError> {
+    Err(StorageError::Full)
 }
 
 async fn sign_up(Json(form): Json<SignUp>) -> String {
@@ -115,6 +122,7 @@ fn app() -> App {
         );
     let router = Router::new()
         .route("/storage", get(storage))
+        .route("/full", get(full))
         .route("/sign-up", post(sign_up))
         .route("/names", post(names))
         .route("/shelves", post(shelves))
@@ -189,6 +197,9 @@ async fn server_errors_do_not_leak() {
         assert_eq!(body.get("detail"), None);
     }
     assert_eq!(problem(get_path("/storage").await)["code"], "storage");
+    // Another variant of the same enum shows its text on purpose.
+    let shown = problem(get_path("/full").await);
+    assert_eq!(shown["detail"], "the disk is full");
 }
 
 #[tokio::test]
@@ -273,8 +284,8 @@ async fn an_error_that_is_not_in_the_document_is_logged() {
         }
     }
     let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
-    let missing = "the document of POST /plain/{id} does not list this answer: \
-        415 unsupported_media_type";
+    let missing = "the document does not list this answer: \
+        POST /plain/{id}: 415 unsupported_media_type";
     assert_eq!(log.matches("does not list").count(), 2, "{log}");
     assert_eq!(log.matches(missing).count(), 2, "{log}");
 }
@@ -294,6 +305,16 @@ fn two_apps_have_their_own_schemas() {
         found.sort();
         assert_eq!(found, names);
     }
+}
+
+#[tokio::test]
+async fn a_nested_document_says_where_its_paths_start() {
+    let api = axum::Router::new().nest("/v2/{tenant}", app().into_router());
+    let request = Request::get("/v2/acme/openapi.json").body(Body::empty());
+    let response = api.oneshot(request.unwrap()).await.unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    let document: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+    assert_eq!(document["servers"], json!([{ "url": "/v2/acme" }]));
 }
 
 #[tokio::test]

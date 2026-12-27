@@ -8,11 +8,11 @@ use std::time::Duration;
 use aide::axum::ApiRouter;
 use aide::generate::in_context;
 use aide::openapi::{
-    Info, OpenApi, Operation, Parameter, ReferenceOr, SchemaObject, SecurityScheme,
+    Info, OpenApi, Operation, Parameter, ReferenceOr, SchemaObject, SecurityScheme, Server,
 };
 use aide::scalar::Scalar;
 use aide::transform::TransformOpenApi;
-use axum::extract::Request;
+use axum::extract::{OriginalUri, Request};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse};
 use schemars::generate::SchemaSettings;
@@ -29,7 +29,7 @@ use tracing::Level;
 use crate::auth::BEARER;
 use crate::extract::{path_parameter, unnamed};
 use crate::normalize::normalize;
-use crate::problem::{Case, ProblemDetails, document};
+use crate::problem::{Case, Failures, ProblemDetails, document, documented};
 use crate::route::Router;
 
 /// An API that is ready to serve.
@@ -108,20 +108,39 @@ impl App {
     pub fn into_router(self) -> axum::Router {
         use axum::routing::get;
 
-        let api = Arc::new(self.api);
+        // Only while you develop: later nobody would act on the warning.
+        let listed = if cfg!(debug_assertions) {
+            documented(&self.api)
+        } else {
+            Failures::new()
+        };
+        let listed = Arc::new(listed);
         let mut router = self.router.route("/health", get(|| async { "ok" }));
         if self.docs {
             // The relative URL also works when the app is nested under a path.
             let page = Scalar::new("openapi.json")
-                .with_title(&api.info.title)
+                .with_title(&self.api.info.title)
                 .html();
             let page = axum::body::Bytes::from(page);
-            let api = Arc::clone(&api);
+            let api = Arc::new(self.api);
             router = router
                 .route("/docs", get(move || async move { Html(page) }))
                 .route(
                     "/openapi.json",
-                    get(move || async move { axum::Json(&*api).into_response() }),
+                    get(move |OriginalUri(uri): OriginalUri| async move {
+                        match uri.path().strip_suffix("/openapi.json") {
+                            // Nested in another router: the paths start there.
+                            Some(base) if !base.is_empty() => {
+                                let mut api = OpenApi::clone(&api);
+                                api.servers = vec![Server {
+                                    url: base.to_owned(),
+                                    ..Server::default()
+                                }];
+                                axum::Json(api).into_response()
+                            }
+                            _ => axum::Json(&*api).into_response(),
+                        }
+                    }),
                 );
         }
 
@@ -132,7 +151,7 @@ impl App {
                 self.timeout,
             ))
             .layer(CatchPanicLayer::new())
-            .layer(axum::middleware::from_fn_with_state(api, normalize))
+            .layer(axum::middleware::from_fn_with_state(listed, normalize))
             .layer(
                 TraceLayer::new_for_http()
                     .make_span_with(span)
@@ -269,7 +288,7 @@ fn references(value: &Value, names: &mut Vec<String>) {
 }
 
 /// What the layers of the app can do to every endpoint.
-const OWN: [Case; 2] = [
+pub(crate) const OWN: [Case; 2] = [
     Case {
         status: 500,
         code: "internal_server_error",
