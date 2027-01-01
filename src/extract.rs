@@ -317,7 +317,8 @@ fn validate<T: Validate + JsonSchema>(value: &T) -> Result<(), ProblemDetails> {
         .into_generator()
         .into_root_schema_for::<T>();
     let mut fields = Vec::new();
-    collect(&errors, schema.as_value(), "", &mut fields);
+    let root = schema.as_value();
+    collect(&errors, root, root, "", &mut fields);
     fields.sort_by(|a, b| (&a.pointer, &a.code).cmp(&(&b.pointer, &b.code)));
 
     let mut problem = ProblemDetails::new(StatusCode::UNPROCESSABLE_ENTITY, VALIDATION.code)
@@ -326,19 +327,27 @@ fn validate<T: Validate + JsonSchema>(value: &T) -> Result<(), ProblemDetails> {
     Err(problem)
 }
 
-fn collect(errors: &ValidationErrors, schema: &Value, at: &str, fields: &mut Vec<FieldError>) {
+fn collect(
+    errors: &ValidationErrors,
+    root: &Value,
+    schema: &Value,
+    at: &str,
+    fields: &mut Vec<FieldError>,
+) {
+    let schema = resolve(root, schema);
     for (field, kind) in errors.errors() {
         // `__all__` holds the rules of the struct itself, and `_tmp_validator`
         // the items of a list that is not in a field.
-        let (at, schema) = if matches!(field.as_ref(), "__all__" | "_tmp_validator") {
+        let own = matches!(field.as_ref(), "__all__" | "_tmp_validator");
+        let (at, schema) = if own || is_flat(field, kind, root, schema) {
             (at.to_owned(), schema)
         } else {
-            let (name, schema) = property(schema, field);
+            let (name, schema) = property(schema, field).unwrap_or((field, &Value::Null));
             let name = name.replace('~', "~0").replace('/', "~1");
-            (format!("{at}/{name}"), schema)
+            (format!("{at}/{name}"), resolve(root, schema))
         };
         match kind {
-            ValidationErrorsKind::Struct(inner) => collect(inner, schema, &at, fields),
+            ValidationErrorsKind::Struct(inner) => collect(inner, root, schema, &at, fields),
             // In a map or a set the index is not the place in the body, so the
             // error points to the whole of it.
             ValidationErrorsKind::List(items)
@@ -347,7 +356,7 @@ fn collect(errors: &ValidationErrors, schema: &Value, at: &str, fields: &mut Vec
             {
                 let mut inner = Vec::new();
                 for errors in items.values() {
-                    collect(errors, &Value::Null, "", &mut inner);
+                    collect(errors, root, &Value::Null, "", &mut inner);
                 }
                 for mut field in inner {
                     field.pointer.clone_from(&at);
@@ -358,12 +367,75 @@ fn collect(errors: &ValidationErrors, schema: &Value, at: &str, fields: &mut Vec
             }
             ValidationErrorsKind::List(items) => {
                 for (index, inner) in items {
-                    collect(inner, &schema["items"], &format!("{at}/{index}"), fields);
+                    collect(
+                        inner,
+                        root,
+                        &schema["items"],
+                        &format!("{at}/{index}"),
+                        fields,
+                    );
                 }
             }
             ValidationErrorsKind::Field(errors) => {
                 fields.extend(errors.iter().map(|error| field_error(&at, error)));
             }
+        }
+    }
+}
+
+/// Follows a schema to the one that describes the value: a type that contains
+/// itself is a `$ref`, which is in an `anyOf` if it is optional.
+fn resolve<'a>(root: &'a Value, mut schema: &'a Value) -> &'a Value {
+    // An enum can refer to itself, so this must not go on forever.
+    for _ in 0..8 {
+        let target = schema["$ref"].as_str().or_else(|| {
+            let parts = schema["anyOf"].as_array().or(schema["allOf"].as_array())?;
+            parts.iter().find_map(|part| part["$ref"].as_str())
+        });
+        let Some(next) = target.and_then(|target| root.pointer(target.strip_prefix('#')?)) else {
+            break;
+        };
+        schema = next;
+    }
+    schema
+}
+
+/// Whether the fields of a struct are next to those of the struct around it,
+/// as `#[serde(flatten)]` puts them.
+///
+/// The schema does not say so. If the fields could also be those of a renamed
+/// struct, the answer is no: a name that the client does not know is better
+/// than the name of another field.
+fn is_flat(field: &str, kind: &ValidationErrorsKind, root: &Value, schema: &Value) -> bool {
+    let ValidationErrorsKind::Struct(inner) = kind else {
+        return false;
+    };
+    // A flat struct can have a field with its own name, which is then a plain value.
+    let holds_fields = |schema: &Value| match &resolve(root, schema)["type"] {
+        Value::String(name) => name == "object",
+        Value::Array(names) => names.iter().any(|name| name == "object"),
+        _ => true,
+    };
+    if property(schema, field).is_some_and(|(_, schema)| holds_fields(schema)) {
+        return false;
+    }
+    let mut names = Vec::new();
+    names_in(inner, schema, &mut names);
+    let has_all = |other: &Value| {
+        let other = resolve(root, other);
+        names.iter().all(|name| property(other, name).is_some())
+    };
+    let mut others = schema["properties"].as_object().into_iter().flatten();
+    !names.is_empty() && !others.any(|(_, other)| has_all(other))
+}
+
+/// Collects the fields with an error that `schema` has itself.
+fn names_in<'a>(errors: &'a ValidationErrors, schema: &Value, names: &mut Vec<&'a str>) {
+    for (field, kind) in errors.errors() {
+        if property(schema, field).is_some() {
+            names.push(field);
+        } else if let ValidationErrorsKind::Struct(inner) = kind {
+            names_in(inner, schema, names);
         }
     }
 }
@@ -374,7 +446,7 @@ fn collect(errors: &ValidationErrors, schema: &Value, at: &str, fields: &mut Vec
 // shortcut: compares names without case and separators, so a one-off
 // `#[serde(rename)]` to another word is not found. Drop this when `validator`
 // reports the serde name.
-fn property<'a>(schema: &'a Value, field: &'a str) -> (&'a str, &'a Value) {
+fn property<'a>(schema: &'a Value, field: &str) -> Option<(&'a str, &'a Value)> {
     let field = field.trim_start_matches("r#");
     let plain = |name: &str| {
         name.chars()
@@ -382,17 +454,15 @@ fn property<'a>(schema: &'a Value, field: &'a str) -> (&'a str, &'a Value) {
             .map(|c| c.to_ascii_lowercase())
             .collect::<String>()
     };
-    let properties = schema["properties"].as_object();
+    let properties = schema["properties"].as_object()?;
     properties
-        .and_then(|properties| properties.get_key_value(field))
+        .get_key_value(field)
         .or_else(|| {
-            properties?
+            properties
                 .iter()
                 .find(|(name, _)| plain(name) == plain(field))
         })
-        .map_or((field, &Value::Null), |(name, schema)| {
-            (name.as_str(), schema)
-        })
+        .map(|(name, schema)| (name.as_str(), schema))
 }
 
 fn field_error(pointer: &str, error: &ValidationError) -> FieldError {

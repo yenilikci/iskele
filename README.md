@@ -243,6 +243,7 @@ See [its README](https://github.com/yenilikci/iskele/tree/main/cli) and [the exa
 - iskele uses a preview of [`aide`](https://github.com/tamasfe/aide) 0.16, because the stable version needs an old `schemars`. If you use `aide` yourself, take the same version, or `iskele::aide`.
 - If the compiler says that `Handler` is not satisfied, look for an input type without `Validate`.
 - Error pointers follow `#[serde(rename_all)]`, but not a `#[serde(rename)]` to a different word. For a field called `type`, write `r#type`.
+- Error pointers follow `#[serde(flatten)]` if the document makes it clear. They have the Rust name of the flat field if another field holds a struct with the same fields, and for a flat map, or a rule on the flat struct as a whole. Do not use `#[schemars(skip)]` on a field that the client sends: its errors can point to another field.
 - An error in a map or a set points to the whole map or set.
 - `Auth` reads bearer tokens. For a cookie or an API key, write an extractor and document it with `iskele::document`.
 - There is no database layer, session store or job queue here. Use the crates you like.
