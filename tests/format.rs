@@ -45,6 +45,55 @@ struct Address {
     post_code: String,
 }
 
+#[derive(Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase")]
+struct Folder {
+    #[validate(length(min = 1))]
+    short_name: String,
+    #[validate(nested)]
+    next_up: Option<Box<Folder>>,
+    #[validate(nested)]
+    #[serde(default)]
+    all_inside: Vec<Folder>,
+}
+
+#[derive(Deserialize, JsonSchema, Validate)]
+struct Parcel {
+    #[validate(length(min = 1))]
+    name: String,
+    #[validate(nested)]
+    #[serde(rename = "shipTo")]
+    address: Option<Receiver>,
+    #[validate(nested)]
+    #[serde(flatten)]
+    weight: Weight,
+}
+
+#[derive(Deserialize, JsonSchema, Validate)]
+struct Receiver {
+    #[validate(length(min = 1))]
+    name: String,
+}
+
+#[derive(Deserialize, JsonSchema, Validate)]
+struct Weight {
+    #[validate(range(min = 1))]
+    weight: u8,
+    #[validate(nested)]
+    #[serde(flatten)]
+    size: Size,
+}
+
+#[derive(Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase")]
+struct Size {
+    #[validate(range(min = 1))]
+    max_width: u8,
+    #[validate(range(min = 1))]
+    #[serde(rename = "tall")]
+    height: u8,
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct Names(Vec<String>);
 
@@ -83,6 +132,18 @@ async fn names(Json(names): Json<Names>) -> String {
 async fn shelves(Json(shelves): Json<Vec<Shelf>>) -> String {
     let rooms = shelves.iter().map(|shelf| shelf.rooms.len());
     format!("{} {}", shelves.len(), rooms.sum::<usize>())
+}
+
+async fn folder(Json(folder): Json<Folder>) -> String {
+    let next = folder.next_up.map(|next| next.short_name);
+    format!("{next:?} {}", folder.all_inside.len())
+}
+
+async fn parcel(Json(parcel): Json<Parcel>) -> String {
+    let Weight { weight, size } = parcel.weight;
+    let to = parcel.address.map(|to| to.name);
+    let size = u16::from(size.max_width) * u16::from(size.height);
+    format!("{} {to:?} {weight} {size}", parcel.name)
 }
 
 /// The error of this extractor is not in the document.
@@ -126,6 +187,8 @@ fn app() -> App {
         .route("/sign-up", post(sign_up))
         .route("/names", post(names))
         .route("/shelves", post(shelves))
+        .route("/folders", post(folder))
+        .route("/parcels", post(parcel))
         .route("/plain/{id}", post(plain))
         .route("/crash", get(crash))
         .route("/slow", get(slow))
@@ -236,6 +299,50 @@ async fn an_error_points_into_a_list_and_at_a_map() {
             { "pointer": "/1/type", "code": "length", "params": { "min": 1 } },
         ])
     );
+}
+
+async fn pointers(path: &str, body: &Value) -> Vec<String> {
+    let body = problem(post_json(path, body).await);
+    let errors = body["errors"].as_array().unwrap().iter();
+    errors
+        .map(|error| error["pointer"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_error_points_into_types_that_contain_themselves() {
+    let folder = json!({
+        "shortName": "a",
+        "nextUp": { "shortName": "", "nextUp": { "shortName": "" } },
+        "allInside": [{ "shortName": "b", "allInside": [{ "shortName": "" }] }],
+    });
+    assert_eq!(
+        pointers("/folders", &folder).await,
+        [
+            "/allInside/0/allInside/0/shortName",
+            "/nextUp/nextUp/shortName",
+            "/nextUp/shortName",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_error_in_a_flat_struct_points_next_to_it() {
+    // `height` is renamed to another word, which does not harm the others.
+    let parcel = json!({ "name": "a", "weight": 0, "maxWidth": 0, "tall": 0 });
+    assert_eq!(
+        pointers("/parcels", &parcel).await,
+        ["/height", "/maxWidth", "/weight"]
+    );
+}
+
+#[tokio::test]
+async fn an_error_never_points_at_another_field() {
+    // `shipTo` is not found, but `/name` is fine.
+    let parcel = json!({
+        "name": "a", "weight": 1, "maxWidth": 1, "tall": 1, "shipTo": { "name": "" },
+    });
+    assert_eq!(pointers("/parcels", &parcel).await, ["/address/name"]);
 }
 
 /// Collects what the app logs.
@@ -375,6 +482,32 @@ async fn path_parameters_get_the_names_of_the_route() {
         (&json!("file"), &json!("string"))
     );
     assert_eq!(document["paths"].get("/raw/json"), None);
+}
+
+#[test]
+fn every_operation_has_an_id_of_its_own() {
+    async fn show() -> String {
+        String::new()
+    }
+    let router = Router::new()
+        .route("/books/{id}", get(show).post(show))
+        .route("/books/id", get(show))
+        .route("/books-id", get(show));
+    let app = App::new("Test", "1", router);
+    let document = serde_json::to_value(app.openapi()).unwrap();
+    let paths = document["paths"].as_object().unwrap().values();
+    let mut ids: Vec<_> = paths
+        .flat_map(|path| path.as_object().unwrap().values())
+        .map(|operation| operation["operationId"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    let expected = [
+        "get_books_id",
+        "get_books_id_2",
+        "get_books_id_3",
+        "post_books_id",
+    ];
+    assert_eq!(ids, expected);
 }
 
 #[tokio::test]

@@ -332,6 +332,7 @@ fn complete(api: &mut OpenApi) {
         .collect();
 
     let mut needs_token = false;
+    let mut used = HashSet::new();
     for (path, item) in &mut paths.paths {
         let ReferenceOr::Item(item) = item else {
             continue;
@@ -347,7 +348,15 @@ fn complete(api: &mut OpenApi) {
             let Some(operation) = operation else {
                 continue;
             };
-            operation.operation_id = Some(operation_id(method, path));
+            // `/books/{id}` and `/books/id` have the same words.
+            let words = operation_id(method, path);
+            let mut id = words.clone();
+            let mut count = 1;
+            while !used.insert(id.clone()) {
+                count += 1;
+                id = format!("{words}_{count}");
+            }
+            operation.operation_id = Some(id);
             needs_token |= operation.security.iter().any(|s| s.contains_key(BEARER));
             name_path_parameters(operation, path);
             document(operation, &OWN);
