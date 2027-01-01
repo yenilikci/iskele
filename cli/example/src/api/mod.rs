@@ -23,7 +23,7 @@ pub(crate) fn router() -> Router<PgPool> {
         .merge(loans::router())
 }
 
-/// The only way in which a list can fail.
+/// The only way in which a list can fail, if its table has no error for it.
 #[derive(Debug, thiserror::Error, Problem)]
 pub(crate) enum ListError {
     /// The database failed. The log says why.

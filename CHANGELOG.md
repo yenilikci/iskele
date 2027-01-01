@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+
+- The pointer of an error in a `#[serde(flatten)]` struct is `/city` instead of `/address/city`, as in the body. The README says where it is not.
+- The pointer of an error deep in a type that contains itself has the names of the client. From the second level on, it had the Rust names.
+- Two operations never have the same `operationId`. `/books/{id}` and `/books/id` both had `get_books_id`; the one that you add later is now `get_books_id_2`.
+
+## iskele-cli, unreleased
+
+Run `iskele generate` again to get these fixes.
+
+### Changed
+
+- **Breaking:** More names look like a secret, such as `apiKey`, `access_key`, `private_key`, `pwd`, `credentials`, `pin` and `otp_code`. They were published without a question, and now need a `--hide` or a `--show`. `hasHeight` no longer looks like one.
+- **Breaking:** A column whose default is the current time in another time zone or type, such as `now() AT TIME ZONE 'utc'`, is read-only. A client could set it.
+- **Breaking:** An error of a rule that a hidden column is part of has the code `conflict` or `rule_broken`. The name of the rule could name the column.
+- **Breaking:** Two unique constraints on the same columns, or two foreign keys, have one error. The second one had a code of its own, such as `title_taken_rule`.
+
+### Fixed
+
+- A date or time that PostgreSQL does not have, such as the year -9999, is a 422 `invalid_value` in a body or a list, and a 404 as the key of a row. It was a 500 `database`.
+- A text or an array that is too long for an index is a 422 `invalid_value`. It was a 409 that said the value is taken, or a 500.
+- The code for a table such as `types` or `matches`, whose singular is a Rust keyword, compiles.
+
 ## [0.2.1] - 2026-12-27
 
 ### Added

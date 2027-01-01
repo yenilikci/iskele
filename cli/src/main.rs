@@ -15,9 +15,27 @@ use sqlx::{Connection, PgConnection};
 use crate::code::{MARK, Options};
 use crate::db::{Kind, Table};
 
-/// Columns with such a word in their name have to be hidden or shown on purpose.
-const SECRETS: [&str; 7] = [
-    "password", "passwd", "secret", "token", "hash", "salt", "api_key",
+/// Columns with such a text in their name have to be hidden or shown on purpose.
+/// The names are in the form of `snake`.
+const SECRETS: [&str; 18] = [
+    "password",
+    "pass_word",
+    "passwd",
+    "pwd",
+    "passphrase",
+    "secret",
+    "token",
+    "hash",
+    "salt",
+    "credential",
+    "api_key",
+    "apikey",
+    "access_key",
+    "accesskey",
+    "private_key",
+    "privatekey",
+    "encryption_key",
+    "encryptionkey",
 ];
 
 /// Generates an iskele API from the tables of a PostgreSQL database.
@@ -183,8 +201,10 @@ async fn generate(args: Generate) -> Result<(), Error> {
 }
 
 fn looks_secret(column: &str) -> bool {
-    let column = column.rsplit('.').next().unwrap_or(column).to_lowercase();
-    SECRETS.iter().any(|word| column.contains(word))
+    let column = name::snake(column.rsplit('.').next().unwrap_or(column));
+    // These are too short to look for them inside of a word, such as `footprint`.
+    let short = |word: &str| word.starts_with("otp") || ["totp", "pin"].contains(&word);
+    SECRETS.iter().any(|word| column.contains(word)) || column.split('_').any(short)
 }
 
 /// Writes the files, but only over files that this program wrote before.
@@ -302,5 +322,46 @@ fn rust_path(text: &str) -> Result<String, String> {
         Ok(text.to_owned())
     } else {
         Err("expected a path such as crate::auth::CurrentUser".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_secret;
+
+    #[test]
+    fn a_secret_is_found_in_any_spelling() {
+        for name in [
+            "password_hash",
+            "PASSWORD",
+            "passWord",
+            "pwd",
+            "api_key",
+            "apiKey",
+            "apikey",
+            "APIKey",
+            "private_key",
+            "privateKey",
+            "credentials",
+            "otp_code",
+            "otpCode",
+            "OTPCode",
+            "totp",
+            "userPIN",
+            "access_key",
+            "encryptionKey",
+        ] {
+            assert!(looks_secret(&format!("users.{name}")), "{name}");
+        }
+        for name in [
+            "has_height",
+            "hasHeight",
+            "isAlternative",
+            "footprint",
+            "shipping",
+            "key",
+        ] {
+            assert!(!looks_secret(&format!("secrets.{name}")), "{name}");
+        }
     }
 }

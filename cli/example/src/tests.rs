@@ -113,9 +113,17 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
         send(&app, "POST", route, body).await;
     }
     send(&app, "PATCH", &loan_uri, json!({ "note": "\0" })).await;
+    // PostgreSQL has no such day.
+    send(&app, "GET", "/loans?due=-9999-01-01", json!({})).await;
 
     let bob = author(&app).await;
     let bob_uri = format!("/authors/{}", bob["id"]);
+    let website = json!({ "name": unique("Eve"), "website": unique("https://eve") });
+    assert_eq!(send(&app, "POST", "/authors", website.clone()).await.0, 201);
+    send(&app, "POST", "/authors", website.clone()).await; // the name is taken, too
+    let website = json!({ "name": unique("Eve"), "website": website["website"] });
+    send(&app, "POST", "/authors", website.clone()).await;
+    send(&app, "PATCH", &bob_uri, website).await;
     for name in [ada["name"].clone(), json!("\0")] {
         let body = json!({ "name": name });
         send(&app, "POST", "/authors", body.clone()).await;
@@ -271,6 +279,30 @@ async fn a_list_goes_on_and_has_filters() {
     assert_eq!(send(&app, "GET", &uri, json!({})).await.0, 404);
     let other = format!("/loans/{}/Eve", books[1]);
     assert_eq!(send(&app, "GET", &other, json!({})).await.0, 200);
+}
+
+#[tokio::test]
+#[ignore = "needs a database, see scripts/check.sh"]
+async fn a_text_that_is_too_long_for_an_index_is_not_taken() {
+    let app = crate::app(pool().await).into_router();
+    let uri = format!("/authors/{}", author(&app).await["id"]);
+    // PostgreSQL compresses a text with a pattern, so this one has none.
+    let mut state = 1_u32;
+    let mut text = |length: usize| -> String {
+        let letter = |_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            char::from(b' ' + u8::try_from((state >> 16) % 95).unwrap())
+        };
+        (0..length).map(letter).collect()
+    };
+    // The error of the first one names the index, the one of the second does not.
+    for length in [5_000, 50_000] {
+        let body = json!({ "name": unique("Ada"), "website": text(length) });
+        for (method, uri) in [("POST", "/authors"), ("PATCH", &uri)] {
+            let (status, problem) = send(&app, method, uri, body.clone()).await;
+            assert_eq!((status, &problem["code"]), (422, &json!("invalid_value")));
+        }
+    }
 }
 
 #[tokio::test]

@@ -18,6 +18,7 @@ pub(super) fn router() -> Router<PgPool> {
 pub(crate) struct Author {
     pub(crate) id: i64,
     pub(crate) name: String,
+    pub(crate) website: Option<String>,
     pub(crate) created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -32,6 +33,9 @@ pub(crate) struct AuthorPage {
     /// Return only rows with this `name`.
     #[validate(does_not_contain(pattern = "\0"))]
     name: Option<String>,
+    /// Return only rows with this `website`.
+    #[validate(does_not_contain(pattern = "\0"))]
+    website: Option<String>,
 }
 
 /// The body of `POST /authors`.
@@ -39,6 +43,7 @@ pub(crate) struct AuthorPage {
 pub(crate) struct NewAuthor {
     #[validate(length(min = 1, max = 100))]
     pub(crate) name: String,
+    pub(crate) website: Option<String>,
 }
 
 /// The body of `PATCH /authors/{id}`. A field that is left out keeps its value.
@@ -47,6 +52,8 @@ pub(crate) struct NewAuthor {
 pub(crate) struct AuthorChanges {
     #[validate(length(min = 1, max = 100))]
     pub(crate) name: Option<String>,
+    #[serde(default, deserialize_with = "super::present")]
+    pub(crate) website: Option<Option<String>>,
 }
 
 async fn list_authors(
@@ -55,16 +62,18 @@ async fn list_authors(
     Query(page): Query<AuthorPage>,
 ) -> Result<Json<Vec<Author>>, super::ListError> {
     let authors = sqlx::query_as(
-        "SELECT id, name, created_at
+        "SELECT id, name, website, created_at
 FROM public.authors
 WHERE ($1 IS NULL OR id > $1)
     AND ($3 IS NULL OR name = $3)
+    AND ($4 IS NULL OR website = $4)
 ORDER BY id
 LIMIT $2",
     )
     .bind(page.after)
     .bind(page.limit.unwrap_or(50))
     .bind(page.name)
+    .bind(page.website)
     .fetch_all(&pool)
     .await?;
     Ok(Json(authors))
@@ -77,12 +86,13 @@ async fn create_author(
 ) -> Result<Created<Author>, CreateAuthorError> {
     let author = sqlx::query_as(
         "INSERT INTO public.authors
-    (name)
+    (name, website)
 VALUES
-    ($1)
-RETURNING id, name, created_at",
+    ($1, $2)
+RETURNING id, name, website, created_at",
     )
     .bind(new.name)
+    .bind(new.website)
     .fetch_one(&pool)
     .await?;
     Ok(Created(author))
@@ -94,7 +104,7 @@ async fn get_author(
     Path(id): Path<i64>,
 ) -> Result<Json<Author>, GetAuthorError> {
     let author = sqlx::query_as(
-        "SELECT id, name, created_at
+        "SELECT id, name, website, created_at
 FROM public.authors
 WHERE id = $1",
     )
@@ -112,12 +122,15 @@ async fn update_author(
 ) -> Result<Json<Author>, UpdateAuthorError> {
     let author = sqlx::query_as(
         "UPDATE public.authors
-SET name = COALESCE($2, name)
+SET name = COALESCE($2, name),
+    website = CASE WHEN $3 THEN $4 ELSE website END
 WHERE id = $1
-RETURNING id, name, created_at",
+RETURNING id, name, website, created_at",
     )
     .bind(id)
     .bind(changes.name)
+    .bind(changes.website.is_some())
+    .bind(changes.website.flatten())
     .fetch_one(&pool)
     .await?;
     Ok(Json(author))
@@ -141,6 +154,10 @@ pub(crate) enum CreateAuthorError {
     #[error("another author has the same name")]
     #[problem(status = 409, code = "name_taken")]
     NameTaken,
+    /// Another author has the same `website`.
+    #[error("another author has the same website")]
+    #[problem(status = 409, code = "website_taken")]
+    WebsiteTaken,
     /// A value does not fit in its column, such as a number with too many digits.
     #[error("a value does not fit in its column")]
     #[problem(status = 422, code = "invalid_value")]
@@ -155,10 +172,14 @@ impl From<sqlx::Error> for CreateAuthorError {
     fn from(error: sqlx::Error) -> Self {
         let known = match &error {
             sqlx::Error::Database(cause) => match cause.constraint() {
-                Some("authors_name_key") => Some(Self::NameTaken),
-                _ if cause.code().is_some_and(|code| code.starts_with("22")) => {
+                _ if cause
+                    .code()
+                    .is_some_and(|code| code.starts_with("22") || code == "54000") =>
+                {
                     Some(Self::InvalidValue)
                 }
+                Some("authors_name_key") => Some(Self::NameTaken),
+                Some("authors_website_key") => Some(Self::WebsiteTaken),
                 _ => None,
             },
             _ => None,
@@ -198,6 +219,10 @@ pub(crate) enum UpdateAuthorError {
     #[error("another author has the same name")]
     #[problem(status = 409, code = "name_taken")]
     NameTaken,
+    /// Another author has the same `website`.
+    #[error("another author has the same website")]
+    #[problem(status = 409, code = "website_taken")]
+    WebsiteTaken,
     /// A value does not fit in its column, such as a number with too many digits.
     #[error("a value does not fit in its column")]
     #[problem(status = 422, code = "invalid_value")]
@@ -213,10 +238,14 @@ impl From<sqlx::Error> for UpdateAuthorError {
         let known = match &error {
             sqlx::Error::RowNotFound => Some(Self::AuthorNotFound),
             sqlx::Error::Database(cause) => match cause.constraint() {
-                Some("authors_name_key") => Some(Self::NameTaken),
-                _ if cause.code().is_some_and(|code| code.starts_with("22")) => {
+                _ if cause
+                    .code()
+                    .is_some_and(|code| code.starts_with("22") || code == "54000") =>
+                {
                     Some(Self::InvalidValue)
                 }
+                Some("authors_name_key") => Some(Self::NameTaken),
+                Some("authors_website_key") => Some(Self::WebsiteTaken),
                 _ => None,
             },
             _ => None,

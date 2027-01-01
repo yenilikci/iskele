@@ -35,7 +35,7 @@ To add routes of your own, use `api::router().merge(my_routes)`. After a change 
 | unique index | 409, such as `title_taken` |
 | foreign key | 422, such as `author_id_unknown`; 409 `in_use` when you delete a row that others refer to |
 | default | the field is optional |
-| identity, generated column, `DEFAULT now()` | the field is read-only |
+| identity, generated column, `DEFAULT now()`, also in another time zone or type | the field is read-only. Not for a time that is only based on it, such as `now() + '7 days'` or `date_trunc('day', now())` |
 | enum type | a Rust enum |
 | comments | descriptions in the document |
 
@@ -52,7 +52,7 @@ Each endpoint documents only the errors that its own columns can cause.
   ```
 
   `User` implements `iskele::Authenticate`, which finds the user of a token.
-- **Which columns.** `--hide users.notes` leaves a column out. A column whose name looks like a secret, such as `password_hash`, needs a `--hide` or a `--show`.
+- **Which columns.** `--hide users.notes` leaves a column out. A column whose name looks like a secret, such as `password_hash` or `accessKey`, needs a `--hide` or a `--show`. The program only knows common English names, so check the others yourself. The document does not name a rule that a hidden column is part of: its code is `conflict` or `rule_broken`.
 
 ## Limits
 

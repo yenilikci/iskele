@@ -235,13 +235,16 @@ impl From<sqlx::Error> for CreateBookError {
     fn from(error: sqlx::Error) -> Self {
         let known = match &error {
             sqlx::Error::Database(cause) => match cause.constraint() {
+                _ if cause
+                    .code()
+                    .is_some_and(|code| code.starts_with("22") || code == "54000") =>
+                {
+                    Some(Self::InvalidValue)
+                }
                 Some("books_author_id_title_key") => Some(Self::AuthorIdTitleTaken),
                 Some("books_author_id_fkey") => Some(Self::AuthorIdUnknown),
                 Some("books_price_check") => Some(Self::BooksPriceCheck),
                 Some("sale_below_price") => Some(Self::SaleBelowPrice),
-                _ if cause.code().is_some_and(|code| code.starts_with("22")) => {
-                    Some(Self::InvalidValue)
-                }
                 _ => None,
             },
             _ => None,
@@ -308,13 +311,16 @@ impl From<sqlx::Error> for UpdateBookError {
         let known = match &error {
             sqlx::Error::RowNotFound => Some(Self::BookNotFound),
             sqlx::Error::Database(cause) => match cause.constraint() {
+                _ if cause
+                    .code()
+                    .is_some_and(|code| code.starts_with("22") || code == "54000") =>
+                {
+                    Some(Self::InvalidValue)
+                }
                 Some("books_author_id_title_key") => Some(Self::AuthorIdTitleTaken),
                 Some("books_author_id_fkey") => Some(Self::AuthorIdUnknown),
                 Some("books_price_check") => Some(Self::BooksPriceCheck),
                 Some("sale_below_price") => Some(Self::SaleBelowPrice),
-                _ if cause.code().is_some_and(|code| code.starts_with("22")) => {
-                    Some(Self::InvalidValue)
-                }
                 _ => None,
             },
             _ => None,
