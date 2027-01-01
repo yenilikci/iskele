@@ -8,6 +8,12 @@ for tool in cargo-deny typos; do
   command -v "$tool" > /dev/null || { echo "Missing $tool. Install the tools with: $install"; exit 1; }
 done
 
+skipped=
+skip() {
+  echo "Skipped $1"
+  skipped=", except the skipped ones above"
+}
+
 # Fail on warnings in these crates, not in dependencies.
 export CARGO_BUILD_WARNINGS=deny
 
@@ -29,7 +35,7 @@ if command -v initdb > /dev/null && command -v pg_ctl > /dev/null; then
   DATABASE_URL="postgres:///postgres?host=$db&user=postgres" \
     cargo test -p iskele-cli -p iskele-example-library --locked -- --ignored
 else
-  echo "Skipped the tests of the generated code; they need PostgreSQL (initdb, pg_ctl and psql)"
+  skip "the tests of the generated code; they need PostgreSQL (initdb, pg_ctl and psql)"
 fi
 
 cargo doc --workspace --no-deps --all-features --locked
@@ -43,6 +49,8 @@ msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
 if rustup toolchain list | grep -q "^$msrv"; then
   cargo "+$msrv" check --workspace --locked --all-targets --all-features
 else
-  echo "Skipped the Rust $msrv check; install it with: rustup toolchain install $msrv --profile minimal"
+  skip "the Rust $msrv check; install it with: rustup toolchain install $msrv --profile minimal"
 fi
-echo "All checks passed."
+# In CI nobody reads the line above.
+[ -z "$skipped" ] || [ -z "${CI:-}" ] || exit 1
+echo "All checks passed$skipped."
