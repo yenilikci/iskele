@@ -4,6 +4,7 @@ CREATE TABLE authors (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name varchar(100) NOT NULL UNIQUE CHECK (length(name) > 0),
     password_hash text,
+    website text UNIQUE,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 COMMENT ON TABLE authors IS 'A person who writes books.';
@@ -33,6 +34,7 @@ CREATE TABLE loans (
     PRIMARY KEY (book_id, reader)
 );
 CREATE INDEX ON loans (reader);
+CREATE INDEX ON loans (due);
 
 -- No primary key: the unique index finds a row.
 CREATE TABLE covers (

@@ -1,7 +1,9 @@
-//! Reads the simple `CHECK` rules, so that they become validation rules.
+//! Reads the SQL of a table: the simple `CHECK` rules, so that they become
+//! validation rules, and the defaults that are a clock.
 
 use sqlparser::ast::{
-    BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, UnaryOperator, Value,
+    BinaryOperator, DateTimeField, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    UnaryOperator, Value,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -18,13 +20,66 @@ pub(crate) struct Limit {
 /// The limits that a rule consists of. `None` if there is anything else in it:
 /// then only the database can check the rule.
 pub(crate) fn limits(sql: &str) -> Option<Vec<Limit>> {
-    let expr = Parser::new(&PostgreSqlDialect {})
+    let mut limits = Vec::new();
+    collect(&parse(sql)?, &mut limits)?;
+    Some(limits)
+}
+
+/// Whether a default is the current time, also in another type or time zone.
+/// A time that is only based on it, such as `now() + '7 days'` or the first day
+/// of this month, is not: a client can have a reason to choose another one.
+pub(crate) fn is_clock(sql: &str) -> bool {
+    // `sqlparser` does not know this time zone, which is new in PostgreSQL 17.
+    parse(&sql.replace(" AT LOCAL", "")).is_some_and(|expr| clock(&expr))
+}
+
+fn clock(expr: &Expr) -> bool {
+    const CLOCKS: [&str; 9] = [
+        "now",
+        "current_timestamp",
+        "current_date",
+        "current_time",
+        "localtimestamp",
+        "localtime",
+        "clock_timestamp",
+        "statement_timestamp",
+        "transaction_timestamp",
+    ];
+    match plain(expr) {
+        Expr::AtTimeZone { timestamp, .. } => clock(timestamp),
+        Expr::Extract {
+            field: DateTimeField::Epoch,
+            expr,
+            ..
+        } => clock(expr),
+        Expr::Function(function) => {
+            let name = function.name.to_string().to_lowercase();
+            // PostgreSQL writes `AT TIME ZONE` like this, too.
+            let in_zone = || matches!(arguments(function).as_slice(), [_, time] if clock(time));
+            CLOCKS.contains(&name.as_str()) || (name == "timezone" && in_zone())
+        }
+        _ => false,
+    }
+}
+
+fn parse(sql: &str) -> Option<Expr> {
+    Parser::new(&PostgreSqlDialect {})
         .try_with_sql(sql)
         .and_then(|mut parser| parser.parse_expr())
-        .ok()?;
-    let mut limits = Vec::new();
-    collect(&expr, &mut limits)?;
-    Some(limits)
+        .ok()
+}
+
+/// The arguments of a function. Empty if one of them is not an expression.
+fn arguments(function: &Function) -> Vec<&Expr> {
+    let FunctionArguments::List(list) = &function.args else {
+        return Vec::new();
+    };
+    let expr = |argument| match argument {
+        &FunctionArg::Unnamed(FunctionArgExpr::Expr(ref expr)) => Some(expr),
+        _ => None,
+    };
+    let all: Option<_> = list.args.iter().map(expr).collect();
+    all.unwrap_or_default()
 }
 
 fn collect(expr: &Expr, limits: &mut Vec<Limit>) -> Option<()> {
@@ -93,11 +148,7 @@ fn subject_of(expr: &Expr) -> Option<(String, bool)> {
             if !["length", "char_length", "character_length"].contains(&name.as_str()) {
                 return None;
             }
-            let FunctionArguments::List(list) = &function.args else {
-                return None;
-            };
-            let [FunctionArg::Unnamed(FunctionArgExpr::Expr(argument))] = list.args.as_slice()
-            else {
+            let [argument] = arguments(function)[..] else {
                 return None;
             };
             match plain(argument) {
@@ -148,6 +199,39 @@ mod tests {
             ),
         ] {
             assert_eq!(limits(sql), Some(expected), "{sql}");
+        }
+    }
+
+    // These, too, are what `pg_get_expr` returns.
+    #[test]
+    fn finds_clocks() {
+        for sql in [
+            "now()",
+            "CURRENT_TIMESTAMP",
+            "CURRENT_TIMESTAMP(3)",
+            "CURRENT_DATE",
+            "CURRENT_TIME",
+            "LOCALTIME",
+            "LOCALTIMESTAMP",
+            "clock_timestamp()",
+            "(now())::date",
+            "timezone('utc'::text, now())",
+            "(now() AT TIME ZONE 'utc'::text)",
+            "(now() AT LOCAL)",
+            "(EXTRACT(epoch FROM now()))::bigint",
+        ] {
+            assert!(is_clock(sql), "{sql}");
+        }
+        for sql in [
+            "(now() + '7 days'::interval)",
+            "date_trunc('month'::text, now())",
+            "(EXTRACT(year FROM now()))::integer",
+            "'2020-01-01'::date",
+            "timezone('utc'::text, '2020-01-01 00:00:00'::timestamp without time zone)",
+            "gen_random_uuid()",
+            "'now()'::text",
+        ] {
+            assert!(!is_clock(sql), "{sql}");
         }
     }
 

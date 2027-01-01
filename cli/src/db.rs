@@ -3,7 +3,7 @@
 use sqlx::postgres::PgConnection;
 
 use crate::Error;
-use crate::check::limits;
+use crate::check::{is_clock, limits};
 use crate::name::type_name;
 
 /// What the generated code has to know about a table.
@@ -28,6 +28,10 @@ pub(crate) struct Table {
 }
 
 #[derive(Debug)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each one is a fact of its own about the column"
+)]
 pub(crate) struct Column {
     pub(crate) name: String,
     /// The name as SQL needs it.
@@ -40,6 +44,8 @@ pub(crate) struct Column {
     pub(crate) default: Option<String>,
     /// Whether an index finds the rows with a value of this column.
     pub(crate) indexed: bool,
+    /// Whether the value is in an index that refuses long ones.
+    pub(crate) size_limited: bool,
     /// Whether only the database sets it.
     pub(crate) read_only: bool,
     pub(crate) comment: Option<String>,
@@ -94,6 +100,7 @@ pub(crate) struct EnumType {
 #[derive(Debug)]
 pub(crate) struct Constraint {
     pub(crate) name: String,
+    /// The columns that it uses, also in an expression.
     pub(crate) columns: Vec<String>,
     pub(crate) rule: Rule,
 }
@@ -189,7 +196,9 @@ pub(crate) async fn table(
     constraints.extend(other_constraints(db, oid, &mut columns).await?);
     let indexed = indexed_columns(db, oid).await?;
     for column in &mut columns {
-        column.indexed = indexed.contains(&column.name);
+        if let Some((_, first, limited)) = indexed.iter().find(|(name, ..)| *name == column.name) {
+            (column.indexed, column.size_limited) = (*first, *limited);
+        }
     }
 
     let (delete_blocked, update_blocked): (bool, Vec<String>) = sqlx::query_as(
@@ -314,6 +323,7 @@ fn column(row: RawColumn, table: &str) -> Result<Column, Error> {
         cast,
         nullable: !row.not_null,
         indexed: false,
+        size_limited: false,
         default,
         comment: row.comment,
         min: None,
@@ -346,16 +356,7 @@ fn scalar(name: &str) -> Option<Kind> {
 /// A clock or a sequence, such as in a `created_at` column. A client that
 /// could set these could lie about them.
 fn set_by_database(default: &str) -> bool {
-    const CLOCKS: [&str; 7] = [
-        "now()",
-        "CURRENT_TIMESTAMP",
-        "CURRENT_DATE",
-        "LOCALTIMESTAMP",
-        "clock_timestamp()",
-        "statement_timestamp()",
-        "transaction_timestamp()",
-    ];
-    CLOCKS.contains(&default) || default.starts_with("nextval(")
+    is_clock(default) || default.starts_with("nextval(")
 }
 
 /// The columns that find one row. Without a primary key, a unique index does
@@ -382,7 +383,8 @@ async fn unique_indexes(
     db: &mut PgConnection,
     oid: i64,
 ) -> Result<Vec<(Constraint, bool)>, sqlx::Error> {
-    let rows: Vec<(String, bool, bool, Vec<String>)> = sqlx::query_as(
+    type Row = (String, bool, bool, Vec<String>, Vec<String>);
+    let rows: Vec<Row> = sqlx::query_as(
         "SELECT c.relname::text, i.indisprimary,
             i.indexprs IS NULL AND i.indpred IS NULL,
             ARRAY(
@@ -391,6 +393,15 @@ async fn unique_indexes(
                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.number
                 WHERE k.position <= i.indnkeyatts
                 ORDER BY k.position
+            ),
+            -- The columns in its expressions and its `WHERE`, too.
+            ARRAY(
+                SELECT a.attname::text
+                FROM pg_depend d
+                JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+                WHERE d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid
+                    AND d.refclassid = 'pg_class'::regclass AND d.refobjid = i.indrelid
+                    AND a.attnum > 0
             )
         FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
         WHERE i.indrelid = $1::int8::oid AND i.indisunique
@@ -401,8 +412,11 @@ async fn unique_indexes(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(name, primary, simple, columns)| {
+        .map(|(name, primary, simple, mut columns, used)| {
             let rule = if simple { Rule::Unique } else { Rule::Conflict };
+            if !simple {
+                columns.extend(used);
+            }
             let index = Constraint {
                 name,
                 columns,
@@ -413,16 +427,23 @@ async fn unique_indexes(
         .collect())
 }
 
-/// The columns that come first in an index of all rows.
-async fn indexed_columns(db: &mut PgConnection, oid: i64) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT a.attname::text
+/// The columns in an index: whether one comes first in an index of all rows, and
+/// whether one holds the whole value, which can then be too long for it.
+async fn indexed_columns(
+    db: &mut PgConnection,
+    oid: i64,
+) -> Result<Vec<(String, bool, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.attname::text,
+            bool_or(a.attnum = i.indkey[0] AND i.indisvalid AND i.indpred IS NULL
+                AND m.amname IN ('btree', 'hash')),
+            bool_or(m.amname NOT IN ('hash', 'gin'))
         FROM pg_index i
         JOIN pg_class c ON c.oid = i.indexrelid
         JOIN pg_am m ON m.oid = c.relam
-        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
-        WHERE i.indrelid = $1::int8::oid AND i.indisvalid AND i.indpred IS NULL
-            AND m.amname IN ('btree', 'hash')",
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY (i.indkey::int2[])
+        WHERE i.indrelid = $1::int8::oid
+        GROUP BY 1",
     )
     .bind(oid)
     .fetch_all(db)
@@ -443,6 +464,14 @@ async fn other_constraints(
                 FROM unnest(c.conkey) WITH ORDINALITY AS k(number, position)
                 JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.number
                 ORDER BY k.position
+            ) || ARRAY(
+                -- The columns in the expressions and the `WHERE` of an `EXCLUDE`.
+                SELECT a.attname::text
+                FROM pg_depend d
+                JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+                WHERE c.contype = 'x' AND d.classid = 'pg_class'::regclass
+                    AND d.objid = c.conindid AND d.refclassid = 'pg_class'::regclass
+                    AND d.refobjid = c.conrelid AND a.attnum > 0
             ),
             r.relname::text, pg_get_expr(c.conbin, c.conrelid)
         FROM pg_constraint c LEFT JOIN pg_class r ON r.oid = c.confrelid

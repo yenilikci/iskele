@@ -198,11 +198,14 @@ impl From<sqlx::Error> for CreateCoverError {
     fn from(error: sqlx::Error) -> Self {
         let known = match &error {
             sqlx::Error::Database(cause) => match cause.constraint() {
-                Some("covers_book_id_side_key") => Some(Self::BookIdSideTaken),
-                Some("covers_book_id_fkey") => Some(Self::BookIdUnknown),
-                _ if cause.code().is_some_and(|code| code.starts_with("22")) => {
+                _ if cause
+                    .code()
+                    .is_some_and(|code| code.starts_with("22") || code == "54000") =>
+                {
                     Some(Self::InvalidValue)
                 }
+                Some("covers_book_id_side_key") => Some(Self::BookIdSideTaken),
+                Some("covers_book_id_fkey") => Some(Self::BookIdUnknown),
                 _ => None,
             },
             _ => None,
@@ -260,7 +263,10 @@ impl From<sqlx::Error> for UpdateCoverError {
         let known = match &error {
             sqlx::Error::RowNotFound => Some(Self::CoverNotFound),
             sqlx::Error::Database(cause) => match cause.constraint() {
-                _ if cause.code().is_some_and(|code| code.starts_with("22")) => {
+                _ if cause
+                    .code()
+                    .is_some_and(|code| code.starts_with("22") || code == "54000") =>
+                {
                     Some(Self::InvalidValue)
                 }
                 _ => None,

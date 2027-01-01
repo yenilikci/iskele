@@ -40,6 +40,8 @@ pub(crate) struct LoanPage {
     /// Return only rows with this `reader`.
     #[validate(does_not_contain(pattern = "\0"))]
     reader: Option<String>,
+    /// Return only rows with this `due`.
+    due: Option<chrono::NaiveDate>,
 }
 
 /// The body of `POST /loans`.
@@ -67,13 +69,14 @@ async fn list_loans(
     _: crate::auth::Token,
     State(pool): State<PgPool>,
     Query(page): Query<LoanPage>,
-) -> Result<Json<Vec<Loan>>, super::ListError> {
+) -> Result<Json<Vec<Loan>>, ListLoanError> {
     let loans = sqlx::query_as(
         "SELECT book_id, reader, due, note
 FROM public.loans
 WHERE ($1 IS NULL AND $2 IS NULL OR (book_id, reader) > ($1, $2))
     AND ($4 IS NULL OR book_id = $4)
     AND ($5 IS NULL OR reader = $5)
+    AND ($6 IS NULL OR due = $6)
 ORDER BY book_id, reader
 LIMIT $3",
     )
@@ -82,6 +85,7 @@ LIMIT $3",
     .bind(page.limit.unwrap_or(50))
     .bind(page.book_id)
     .bind(page.reader)
+    .bind(page.due)
     .fetch_all(&pool)
     .await?;
     Ok(Json(loans))
@@ -162,6 +166,36 @@ async fn delete_loan(
 }
 
 #[derive(Debug, thiserror::Error, Problem)]
+pub(crate) enum ListLoanError {
+    /// A value does not fit in its column, such as a number with too many digits.
+    #[error("a value does not fit in its column")]
+    #[problem(status = 422, code = "invalid_value")]
+    InvalidValue,
+    /// The database failed. The log says why.
+    #[error("the database failed")]
+    #[problem(status = 500, code = "database")]
+    Database(#[source] sqlx::Error),
+}
+
+impl From<sqlx::Error> for ListLoanError {
+    fn from(error: sqlx::Error) -> Self {
+        let known = match &error {
+            sqlx::Error::Database(cause) => match cause.constraint() {
+                _ if cause
+                    .code()
+                    .is_some_and(|code| code.starts_with("22") || code == "54000") =>
+                {
+                    Some(Self::InvalidValue)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        known.unwrap_or(Self::Database(error))
+    }
+}
+
+#[derive(Debug, thiserror::Error, Problem)]
 pub(crate) enum CreateLoanError {
     /// Another loan has the same `book_id`, `reader`.
     #[error("another loan has the same book_id, reader")]
@@ -185,11 +219,14 @@ impl From<sqlx::Error> for CreateLoanError {
     fn from(error: sqlx::Error) -> Self {
         let known = match &error {
             sqlx::Error::Database(cause) => match cause.constraint() {
-                Some("loans_pkey") => Some(Self::BookIdReaderTaken),
-                Some("loans_book_id_fkey") => Some(Self::BookIdUnknown),
-                _ if cause.code().is_some_and(|code| code.starts_with("22")) => {
+                _ if cause
+                    .code()
+                    .is_some_and(|code| code.starts_with("22") || code == "54000") =>
+                {
                     Some(Self::InvalidValue)
                 }
+                Some("loans_pkey") => Some(Self::BookIdReaderTaken),
+                Some("loans_book_id_fkey") => Some(Self::BookIdUnknown),
                 _ => None,
             },
             _ => None,
@@ -247,7 +284,10 @@ impl From<sqlx::Error> for UpdateLoanError {
         let known = match &error {
             sqlx::Error::RowNotFound => Some(Self::LoanNotFound),
             sqlx::Error::Database(cause) => match cause.constraint() {
-                _ if cause.code().is_some_and(|code| code.starts_with("22")) => {
+                _ if cause
+                    .code()
+                    .is_some_and(|code| code.starts_with("22") || code == "54000") =>
+                {
                     Some(Self::InvalidValue)
                 }
                 _ => None,

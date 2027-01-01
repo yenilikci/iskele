@@ -58,19 +58,24 @@ pub(crate) fn module(tables: &[Table], options: &Options) -> String {
         line!(out, ".merge({}::router())", snake(&table.name));
     }
     line!(out, "}}");
-    line!(out);
-    line!(out, "/// The only way in which a list can fail.");
-    line!(out, "#[derive(Debug, thiserror::Error, Problem)]");
-    line!(out, "pub(crate) enum ListError {{");
-    out.push_str(&Failure::database().variant());
-    line!(out, "}}");
-    line!(out);
-    line!(out, "impl From<sqlx::Error> for ListError {{");
-    line!(
-        out,
-        "fn from(error: sqlx::Error) -> Self {{ Self::Database(error) }}"
-    );
-    line!(out, "}}");
+    if !tables.iter().all(lists_times) {
+        line!(out);
+        line!(
+            out,
+            "/// The only way in which a list can fail, if its table has no error for it."
+        );
+        line!(out, "#[derive(Debug, thiserror::Error, Problem)]");
+        line!(out, "pub(crate) enum ListError {{");
+        out.push_str(&Failure::database().variant());
+        line!(out, "}}");
+        line!(out);
+        line!(out, "impl From<sqlx::Error> for ListError {{");
+        line!(
+            out,
+            "fn from(error: sqlx::Error) -> Self {{ Self::Database(error) }}"
+        );
+        line!(out, "}}");
+    }
 
     let mut enums: Vec<&EnumType> = Vec::new();
     for column in tables.iter().flat_map(|table| &table.columns) {
@@ -174,12 +179,21 @@ fn filters(table: &Table) -> impl Iterator<Item = &Column> {
     })
 }
 
+/// Whether a parameter of the list is a time. PostgreSQL refuses some of those
+/// that `chrono` reads, such as a day in the year -9999.
+fn lists_times(table: &Table) -> bool {
+    let mut columns = key_columns(table).into_iter().chain(filters(table));
+    columns.any(|column| is_time(&column.kind))
+}
+
 /// The names that the code of one table uses.
 struct Names {
     /// `Book`
     row: String,
     /// `book`
     one: String,
+    /// `book` as the name of a variable, so `type_` for `type`.
+    variable: String,
     /// `books`
     many: String,
 }
@@ -190,6 +204,7 @@ pub(crate) fn table(table: &Table, options: &Options) -> String {
     let one = singular(&many);
     let names = Names {
         row: row_name(table),
+        variable: snake(&one),
         one,
         many,
     };
@@ -467,7 +482,12 @@ fn list_handler(out: &mut String, table: &Table, names: &Names, options: &Option
     guard(out, options);
     line!(out, "State(pool): State<PgPool>,");
     line!(out, "Query(page): Query<{row}Page>,");
-    line!(out, ") -> Result<Json<Vec<{row}>>, super::ListError> {{");
+    let error = if lists_times(table) {
+        format!("List{row}Error")
+    } else {
+        "super::ListError".to_owned()
+    };
+    line!(out, ") -> Result<Json<Vec<{row}>>, {error}> {{");
     line!(out, "let {many} = sqlx::query_as({})", literal(&sql));
     for (name, _) in &cursor {
         line!(out, ".bind(page.{})", snake(name));
@@ -480,7 +500,9 @@ fn list_handler(out: &mut String, table: &Table, names: &Names, options: &Option
 }
 
 fn create_handler(out: &mut String, table: &Table, names: &Names, options: &Options) {
-    let Names { row, one, .. } = names;
+    let Names {
+        row, one, variable, ..
+    } = names;
 
     let values: Vec<String> = inputs(table)
         .enumerate()
@@ -505,17 +527,19 @@ fn create_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
     line!(out, "State(pool): State<PgPool>,");
     line!(out, "Json(new): Json<New{row}>,");
     line!(out, ") -> Result<Created<{row}>, Create{row}Error> {{");
-    line!(out, "let {one} = sqlx::query_as({})", literal(&sql));
+    line!(out, "let {variable} = sqlx::query_as({})", literal(&sql));
     for column in inputs(table) {
         line!(out, ".bind(new.{})", snake(&column.name));
     }
     line!(out, ".fetch_one(&pool).await?;");
-    line!(out, "Ok(Created({one}))");
+    line!(out, "Ok(Created({variable}))");
     line!(out, "}}");
 }
 
 fn get_handler(out: &mut String, table: &Table, names: &Names, options: &Options) {
-    let Names { row, one, .. } = names;
+    let Names {
+        row, one, variable, ..
+    } = names;
     let sql = format!(
         "SELECT {}\nFROM {}\nWHERE {}",
         selected(table),
@@ -528,14 +552,16 @@ fn get_handler(out: &mut String, table: &Table, names: &Names, options: &Options
     line!(out, "State(pool): State<PgPool>,");
     line!(out, "Path(id): Path<{}>,", key_type(table));
     line!(out, ") -> Result<Json<{row}>, Get{row}Error> {{");
-    line!(out, "let {one} = sqlx::query_as({})", literal(&sql));
+    line!(out, "let {variable} = sqlx::query_as({})", literal(&sql));
     line!(out, "{}.fetch_one(&pool).await?;", bind_key(table));
-    line!(out, "Ok(Json({one}))");
+    line!(out, "Ok(Json({variable}))");
     line!(out, "}}");
 }
 
 fn update_handler(out: &mut String, table: &Table, names: &Names, options: &Options) {
-    let Names { row, one, .. } = names;
+    let Names {
+        row, one, variable, ..
+    } = names;
     let mut index = table.key.len();
     let mut sets = Vec::new();
     let mut binds = String::new();
@@ -575,11 +601,11 @@ fn update_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
     line!(out, "Path(id): Path<{}>,", key_type(table));
     line!(out, "Json(changes): Json<{row}Changes>,");
     line!(out, ") -> Result<Json<{row}>, Update{row}Error> {{");
-    line!(out, "let {one} = sqlx::query_as({})", literal(&sql));
+    line!(out, "let {variable} = sqlx::query_as({})", literal(&sql));
     line!(out, "{}", bind_key(table));
     out.push_str(&binds);
     line!(out, ".fetch_one(&pool).await?;");
-    line!(out, "Ok(Json({one}))");
+    line!(out, "Ok(Json({variable}))");
     line!(out, "}}");
 }
 
@@ -624,7 +650,8 @@ struct Failure {
 /// How the database reports a failure.
 enum Cause {
     NoRow,
-    Constraint(String),
+    /// One of these constraints.
+    Constraint(Vec<String>),
     InUse,
     InvalidValue,
     Other,
@@ -649,6 +676,16 @@ impl Failure {
             "The database failed. The log says why.".to_owned(),
             "the database failed".to_owned(),
             Cause::Other,
+        )
+    }
+
+    fn invalid_value() -> Self {
+        Self::new(
+            422,
+            "invalid_value".to_owned(),
+            "A value does not fit in its column, such as a number with too many digits.".to_owned(),
+            "a value does not fit in its column".to_owned(),
+            Cause::InvalidValue,
         )
     }
 
@@ -686,25 +723,32 @@ impl Failure {
             .map(|c| snake(c))
             .collect::<Vec<_>>()
             .join("_");
-        let cause = Cause::Constraint(name.clone());
-        // The document must not name a hidden column.
+        let cause = Cause::Constraint(vec![name.clone()]);
+        // The document must not name a hidden column. The name of the rule often does.
         let secret = columns.iter().any(|column| table.hidden.contains(column));
         match rule {
             Rule::Check(_) | Rule::ForeignKey(_) if secret => Self::new(
                 422,
-                snake(name),
-                format!("The row breaks the rule `{name}`."),
-                format!("the row breaks the rule {name}"),
+                "rule_broken".to_owned(),
+                "The row breaks a rule of the table.".to_owned(),
+                "the row breaks a rule of the table".to_owned(),
                 cause,
             ),
-            Rule::Unique if !secret => Self::new(
+            Rule::Unique | Rule::Conflict if secret => Self::new(
+                409,
+                "conflict".to_owned(),
+                "The row conflicts with another one.".to_owned(),
+                "the row conflicts with another one".to_owned(),
+                cause,
+            ),
+            Rule::Unique => Self::new(
                 409,
                 format!("{code}_taken"),
                 format!("Another {} has the same `{list}`.", names.one),
                 format!("another {} has the same {words}", names.one),
                 cause,
             ),
-            Rule::Unique | Rule::Conflict => Self::new(
+            Rule::Conflict => Self::new(
                 409,
                 snake(name),
                 format!("The row conflicts with another one, by the rule `{name}`."),
@@ -750,6 +794,10 @@ impl Failure {
 
 fn errors(out: &mut String, table: &Table, names: &Names, can_create: bool, can_update: bool) {
     let row = &names.row;
+    if lists_times(table) {
+        let failures = vec![Failure::invalid_value()];
+        error_enum(out, table, &format!("List{row}Error"), failures);
+    }
     if can_create {
         let columns: Vec<&Column> = inputs(table).collect();
         let failures = write_failures(table, names, &columns);
@@ -790,16 +838,22 @@ fn write_failures(table: &Table, names: &Names, columns: &[&Column]) -> Vec<Fail
         if !unclear && !constraint.columns.iter().any(written) {
             continue;
         }
-        failures.push(Failure::of_constraint(constraint, table, names));
+        let failure = Failure::of_constraint(constraint, table, names);
+        // A client cannot tell two of these apart, so they are one.
+        let same =
+            |other: &&mut Failure| (&other.code, &other.doc) == (&failure.code, &failure.doc);
+        if let Some(Cause::Constraint(names)) =
+            failures.iter_mut().find(same).map(|other| &mut other.cause)
+        {
+            names.push(constraint.name.clone());
+        } else {
+            failures.push(failure);
+        }
     }
-    if columns.iter().any(|column| can_misfit(&column.kind)) {
-        failures.push(Failure::new(
-            422,
-            "invalid_value".to_owned(),
-            "A value does not fit in its column, such as a number with too many digits.".to_owned(),
-            "a value does not fit in its column".to_owned(),
-            Cause::InvalidValue,
-        ));
+    // A list is short enough for a column, but it can be too long for an index.
+    let too_long = |column: &Column| column.size_limited && matches!(column.kind, Kind::Array(_));
+    if columns.iter().any(|c| can_misfit(&c.kind) || too_long(c)) {
+        failures.push(Failure::invalid_value());
     }
     failures
 }
@@ -809,13 +863,20 @@ fn can_misfit(kind: &Kind) -> bool {
     match kind {
         Kind::Text | Kind::Numeric | Kind::Json | Kind::Jsonb | Kind::Bytes => true,
         Kind::Array(element) => can_misfit(element),
-        _ => false,
+        other => is_time(other),
     }
+}
+
+fn is_time(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Timestamptz | Kind::Timestamp | Kind::Date | Kind::Time
+    )
 }
 
 fn error_enum(out: &mut String, table: &Table, name: &str, mut failures: Vec<Failure>) {
     failures.push(Failure::database());
-    // Two indexes can be on the same columns, and a rule can have any name.
+    // A rule can have any name.
     let mut used = HashSet::new();
     for failure in failures.iter_mut().rev() {
         while !used.insert(failure.variant.clone()) {
@@ -836,26 +897,31 @@ fn error_enum(out: &mut String, table: &Table, name: &str, mut failures: Vec<Fai
     for failure in &failures {
         let variant = &failure.variant;
         match &failure.cause {
-            Cause::Constraint(name) => line!(arms, "Some({name:?}) => Some(Self::{variant}),"),
+            Cause::Constraint(names) => {
+                let names: Vec<_> = names.iter().map(|name| format!("{name:?}")).collect();
+                line!(arms, "Some({}) => Some(Self::{variant}),", names.join(" | "));
+            }
             // RESTRICT has a code of its own since PostgreSQL 18.
             Cause::InUse => line!(
                 arms,
                 "_ if matches!(cause.code().as_deref(), Some(\"23503\" | \"23001\")) => Some(Self::{variant}),"
             ),
-            Cause::InvalidValue => line!(
-                arms,
-                "_ if cause.code().is_some_and(|code| code.starts_with(\"22\")) => Some(Self::{variant}),"
+            // 54000 is a value that is too long for an index. It names the index, so
+            // this goes before the constraints.
+            Cause::InvalidValue => arms.insert_str(
+                0,
+                &format!("_ if cause.code().is_some_and(|code| code.starts_with(\"22\") || code == \"54000\") => Some(Self::{variant}),\n"),
             ),
             Cause::NoRow | Cause::Other => {}
         }
     }
-    // No row has a text key that PostgreSQL refuses, such as one with a zero byte.
+    // No row has a key that PostgreSQL refuses, such as a text with a zero byte.
     let refused = failures
         .iter()
         .any(|f| matches!(f.cause, Cause::InvalidValue));
     if let Some(no_row) = no_row
         && !refused
-        && key_columns(table).iter().any(|key| key.kind == Kind::Text)
+        && key_columns(table).iter().any(|key| can_misfit(&key.kind))
     {
         line!(
             arms,

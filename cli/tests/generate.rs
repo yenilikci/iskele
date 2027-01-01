@@ -103,6 +103,111 @@ fn a_constraint_that_is_not_enforced_is_no_error() {
     }
 }
 
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn a_value_that_postgresql_refuses_is_no_server_error() {
+    psql(
+        "DROP SCHEMA IF EXISTS times CASCADE;
+        CREATE SCHEMA times;
+        CREATE TABLE times.days (
+            day date PRIMARY KEY,
+            opens time NOT NULL,
+            seen timestamp NOT NULL DEFAULT (now() AT TIME ZONE 'utc')
+        );",
+    )
+    .unwrap();
+    let (folder, output) = generate("times", "--table times.days").unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+
+    let days = fs::read_to_string(folder.join("src/api/days.rs")).unwrap();
+    for name in ["ListDayError", "CreateDayError", "UpdateDayError"] {
+        let (_, rest) = days.split_once(&format!("enum {name} {{")).unwrap();
+        let (variants, _) = rest.split_once("\n}").unwrap();
+        assert!(variants.contains("invalid_value"), "{name}: {variants}");
+    }
+    // No list uses the error that the tables share, and it would be a warning.
+    let module = fs::read_to_string(folder.join("src/api/mod.rs")).unwrap();
+    assert!(!module.contains("ListError"));
+    // Only the database sets a clock.
+    let (_, rest) = days.split_once("struct NewDay {").unwrap();
+    assert!(!rest.split_once("\n}").unwrap().0.contains("seen"));
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn the_document_does_not_name_a_hidden_column() {
+    psql(
+        "DROP SCHEMA IF EXISTS hidden CASCADE;
+        CREATE SCHEMA hidden;
+        CREATE TABLE hidden.people (
+            id int PRIMARY KEY,
+            email text NOT NULL,
+            clinic int,
+            UNIQUE (email, clinic),
+            CONSTRAINT people_clinic_rule CHECK (clinic > 0 OR email <> ''),
+            CONSTRAINT people_clinic_size CHECK (clinic < 9 OR email <> 'a'),
+            CONSTRAINT people_clinic_excl EXCLUDE ((abs(clinic)) WITH =)
+        );
+        CREATE UNIQUE INDEX people_clinic_abs ON hidden.people (abs(clinic));
+        CREATE UNIQUE INDEX people_no_clinic ON hidden.people (email) WHERE clinic IS NULL;
+        CREATE UNIQUE INDEX people_email_lower ON hidden.people (lower(email));",
+    )
+    .unwrap();
+    let args = "--table hidden.people --hide hidden.people.clinic";
+    let (folder, output) = generate("hidden", args).unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+
+    let people = fs::read_to_string(folder.join("src/api/people.rs")).unwrap();
+    // The code has to know the constraints. The client sees only these lines.
+    let seen = |line: &&str| ["///", "#["].iter().any(|s| line.trim().starts_with(s));
+    for line in people.lines().filter(seen) {
+        assert!(!line.contains("clinic"), "{line}");
+    }
+    // Once in the error of a new row, and once in that of a change.
+    for code in ["conflict", "rule_broken", "people_email_lower"] {
+        let code = format!("code = \"{code}\"");
+        assert_eq!(people.matches(&code).count(), 2, "{code}");
+    }
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn a_list_can_be_too_long_for_an_index() {
+    psql(
+        "DROP SCHEMA IF EXISTS lists CASCADE;
+        CREATE SCHEMA lists;
+        CREATE TABLE lists.sets (id int PRIMARY KEY, members int[] NOT NULL UNIQUE);
+        CREATE TABLE lists.bags (id int PRIMARY KEY, members int[] NOT NULL);
+        CREATE INDEX ON lists.bags USING gin (members);",
+    )
+    .unwrap();
+    let (folder, output) = generate("lists", "--table lists.sets --table lists.bags").unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+    let read = |file| fs::read_to_string(folder.join("src/api").join(file)).unwrap();
+    let sets = read("sets.rs");
+    // The error names the index, so this has to come before the constraint.
+    let too_long = sets.find("\"54000\"").unwrap();
+    assert!(too_long < sets.find("Some(\"sets_members_key\")").unwrap());
+    assert!(!read("bags.rs").contains("invalid_value"));
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn a_table_can_have_the_name_of_a_keyword() {
+    psql(
+        "DROP SCHEMA IF EXISTS words CASCADE;
+        CREATE SCHEMA words;
+        CREATE TABLE words.types (id int PRIMARY KEY, name text NOT NULL);
+        CREATE TABLE words.matches (id int PRIMARY KEY, name text NOT NULL);",
+    )
+    .unwrap();
+    let (_, output) = generate("words", "--table words.types --table words.matches").unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+    // rustfmt cannot read code that is not valid.
+    let output = String::from_utf8_lossy(&output.stdout);
+    assert!(!output.contains("rustfmt did not run"), "{output}");
+}
+
 fn psql(sql: &str) -> io::Result<String> {
     let url = std::env::var("DATABASE_URL").map_err(io::Error::other)?;
     let output = Command::new("psql")
