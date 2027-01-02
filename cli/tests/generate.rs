@@ -241,6 +241,280 @@ fn every_table_has_an_owner_or_is_shared() {
 
 #[test]
 #[ignore = "needs a database, see scripts/check.sh"]
+fn no_request_reaches_the_rows_of_others_through_a_foreign_key() {
+    psql(
+        "DROP SCHEMA IF EXISTS reach CASCADE;
+        CREATE SCHEMA reach;
+        CREATE TABLE reach.users (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            email text NOT NULL UNIQUE,
+            name text NOT NULL
+        );
+        -- This one is not published, but it passes the delete on.
+        CREATE TABLE reach.accounts (
+            id int PRIMARY KEY REFERENCES reach.users ON DELETE CASCADE
+        );
+        CREATE TABLE reach.tags (id int PRIMARY KEY, name text NOT NULL);
+        CREATE TABLE reach.notes (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int NOT NULL REFERENCES reach.accounts ON DELETE CASCADE,
+            email text REFERENCES reach.users (email) ON UPDATE CASCADE,
+            tag_id int REFERENCES reach.tags,
+            UNIQUE (user_id, id)
+        );
+        -- Without a note, a part would get another owner.
+        CREATE TABLE reach.parts (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int DEFAULT 1,
+            note_id int,
+            FOREIGN KEY (user_id, note_id) REFERENCES reach.notes (user_id, id)
+                ON DELETE SET DEFAULT
+        );",
+    )
+    .unwrap();
+    let args = "--guard crate::Me
+        --table reach.users --shared reach.users --table reach.tags --shared reach.tags
+        --table reach.notes --owner reach.notes.user_id
+        --table reach.parts --owner reach.parts.user_id";
+    let (folder, output) = generate("reach", args).unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+    let printed = String::from_utf8_lossy(&output.stdout);
+    for message in [
+        "no DELETE for reach.users, because it would also delete or change rows of reach.notes",
+        "PATCH for reach.users leaves email out",
+        "a DELETE for reach.tags tells that a row of reach.notes",
+        "no DELETE for reach.notes, because it would also delete or change rows of reach.parts",
+    ] {
+        assert!(printed.contains(message), "{message}: {printed}");
+    }
+
+    let read = |file| fs::read_to_string(folder.join("src/api").join(file)).unwrap();
+    for (file, has_delete) in [
+        ("users.rs", false),
+        ("tags.rs", true),
+        ("notes.rs", false),
+        ("parts.rs", true),
+    ] {
+        assert_eq!(read(file).contains("DELETE FROM"), has_delete, "{file}");
+        assert_eq!(read(file).contains(".delete("), has_delete, "{file}");
+    }
+    let users = read("users.rs");
+    let (_, changes) = users.split_once("struct UserChanges {").unwrap();
+    let (changes, _) = changes.split_once("\n}").unwrap();
+    assert!(changes.contains("name") && !changes.contains("email"));
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn a_rule_that_hides_from_the_owner_is_found() {
+    psql(
+        "DROP SCHEMA IF EXISTS sly CASCADE;
+        CREATE SCHEMA sly;
+        CREATE TYPE sly.owner AS ENUM ('person', 'company');
+        CREATE TABLE sly.notes (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int NOT NULL,
+            title text NOT NULL,
+            room int,
+            kind sly.owner,
+            email text,
+            email_lower text GENERATED ALWAYS AS (lower(email)) STORED UNIQUE
+                CHECK (length(email_lower) < 9),
+            CONSTRAINT room_all EXCLUDE (room WITH =) WHERE (user_id > 0),
+            CONSTRAINT room_mine EXCLUDE (user_id WITH =, room WITH =)
+        );
+        CREATE UNIQUE INDEX title_all ON sly.notes (title) WHERE user_id IS NOT NULL;
+        CREATE UNIQUE INDEX lower_all ON sly.notes (lower(title)) INCLUDE (user_id);
+        CREATE UNIQUE INDEX lower_mine ON sly.notes (user_id, lower(title));
+        CREATE TABLE sly.photos (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int NOT NULL,
+            raw int,
+            note_id int GENERATED ALWAYS AS (raw) STORED REFERENCES sly.notes
+        );
+        CREATE TABLE sly.carts (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int NOT NULL
+        );
+        CREATE TABLE sly.private_notes (user_id int NOT NULL, PRIMARY KEY (id))
+            INHERITS (sly.notes);
+        CREATE TABLE sly.all_rows (id int PRIMARY KEY, name text);
+        CREATE TABLE sly.own_rows (user_id int NOT NULL, PRIMARY KEY (id))
+            INHERITS (sly.all_rows);",
+    )
+    .unwrap();
+    let notes = "--guard crate::Me --table sly.notes --owner sly.notes.user_id";
+    let photos = "--table sly.photos --owner sly.photos.user_id";
+    let carts = "--table sly.carts --owner sly.carts.user_id";
+    let heirs = "--table sly.private_notes --owner sly.private_notes.user_id";
+    let (folder, output) = generate("sly", &format!("{notes} {photos}")).unwrap();
+    // The client sends `raw`, and the database makes the reference of it.
+    advice(&output);
+    let rows = "--guard crate::Me --table sly.all_rows --shared sly.all_rows
+        --table sly.own_rows --owner sly.own_rows.user_id";
+    assert!(error(&run(&folder, rows).unwrap()).contains("inherits from it"));
+
+    let output = run(&folder, &format!("{notes} {carts} {heirs}")).unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+    let printed = String::from_utf8_lossy(&output.stdout);
+    for rule in [
+        "notes_email_lower_key",
+        "room_all",
+        "title_all",
+        "lower_all",
+    ] {
+        let warning = format!("the rule {rule} of sly.notes is the same for all users");
+        assert!(printed.contains(&warning), "{rule}: {printed}");
+    }
+    assert!(!printed.contains("_mine"), "{printed}");
+    assert!(printed.contains("no POST for sly.carts"), "{printed}");
+    let read = |file| fs::read_to_string(folder.join("src/api").join(file)).unwrap();
+    // The name of the trait is taken.
+    assert!(read("mod.rs").contains("enum OwnerKind {"));
+    for rule in ["email_lower_taken", "notes_email_lower_check"] {
+        assert_eq!(
+            read("notes.rs")
+                .matches(&format!("code = \"{rule}\""))
+                .count(),
+            2
+        );
+    }
+
+    let output = run(&folder, &format!("--guard crate::Me {photos}")).unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(printed.contains("(note_id) refers to sly.notes, which has no `--table`"));
+}
+
+/// The SQL that the program prints to put the owner into a foreign key.
+fn advice(output: &Output) -> String {
+    let message = error(output);
+    let (reason, sql) = message.split_once(":\n").unwrap_or_default();
+    assert!(reason.contains("can refer to a row of another user"));
+    sql.to_owned()
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn the_sql_for_a_foreign_key_works() {
+    let version: u32 = psql("SHOW server_version_num").unwrap().parse().unwrap();
+    // Only since PostgreSQL 15 can the owner stay when the other row goes.
+    let sets_some = version >= 150_000;
+    let args = "--guard crate::Me --table fixes.notes --owner fixes.notes.user_id
+        --table fixes.parts --owner fixes.parts.user_id";
+    let mut cases = vec![
+        ("(note_id) REFERENCES fixes.notes", "", ""),
+        (
+            "(note_id) REFERENCES fixes.notes ON DELETE SET DEFAULT",
+            "",
+            " ON DELETE SET DEFAULT (note_id)",
+        ),
+        (
+            "(note_id) REFERENCES fixes.notes MATCH FULL ON UPDATE SET NULL ON DELETE SET NULL
+                DEFERRABLE",
+            "",
+            " ON DELETE SET NULL (note_id) DEFERRABLE",
+        ),
+        (
+            "(\"Org)\", note_id) REFERENCES fixes.notes (org, id) ON UPDATE CASCADE",
+            "\"Org)\", ",
+            " ON UPDATE CASCADE",
+        ),
+    ];
+    if sets_some {
+        cases.push((
+            "(\"Org)\", note_id) REFERENCES fixes.notes (org, id) ON DELETE SET NULL (note_id)",
+            "\"Org)\", ",
+            " ON DELETE SET NULL (note_id)",
+        ));
+    }
+    for (key, org, actions) in cases {
+        psql(&format!(
+            "DROP SCHEMA IF EXISTS fixes CASCADE;
+            CREATE SCHEMA fixes;
+            CREATE TABLE fixes.notes (
+                id int PRIMARY KEY,
+                user_id int NOT NULL,
+                org int,
+                UNIQUE (org, id),
+                UNIQUE (user_id, id) DEFERRABLE -- no foreign key can use it
+            );
+            CREATE TABLE fixes.parts (
+                id int PRIMARY KEY,
+                user_id int NOT NULL,
+                \"Org)\" int,
+                note_id int,
+                CONSTRAINT \"My key\" FOREIGN KEY {key}
+            );
+            INSERT INTO fixes.notes VALUES (1, 7, 3);
+            INSERT INTO fixes.parts VALUES (1, 7, 3, 1), (2, 7, NULL, NULL);"
+        ))
+        .unwrap();
+        let (folder, output) = generate("fixes", args).unwrap();
+        psql(&advice(&output)).unwrap();
+        let output = run(&folder, args).unwrap();
+        assert!(output.status.success(), "{}", error(&output));
+
+        let rule = psql(
+            "SELECT conname || ' ' || pg_get_constraintdef(oid) FROM pg_constraint
+            WHERE conrelid = 'fixes.parts'::regclass AND contype = 'f'",
+        )
+        .unwrap();
+        let refers = if org.is_empty() { "" } else { "org, " };
+        let actions = match actions.split_once(" (note_id)") {
+            Some((_, rest)) if !sets_some => rest,
+            _ => actions,
+        };
+        assert_eq!(
+            rule,
+            format!(
+                "My key FOREIGN KEY (user_id, {org}note_id) REFERENCES fixes.notes(user_id, {refers}id){actions}"
+            )
+        );
+        if actions.contains("ON DELETE SET") {
+            psql("DELETE FROM fixes.notes").unwrap();
+            let part = psql("SELECT user_id, note_id IS NULL FROM fixes.parts WHERE id = 1");
+            assert_eq!(part.unwrap(), "7|t");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn a_foreign_key_that_cannot_have_the_owner_is_explained() {
+    psql(
+        "DROP SCHEMA IF EXISTS across CASCADE;
+        CREATE SCHEMA across;
+        CREATE TABLE across.profiles (user_id int PRIMARY KEY, name text NOT NULL);
+        CREATE TABLE across.follows (
+            user_id int,
+            followed_id int REFERENCES across.profiles,
+            PRIMARY KEY (user_id, followed_id)
+        );",
+    )
+    .unwrap();
+    let args = "--guard crate::Me --table across.profiles --owner across.profiles.user_id
+        --table across.follows --owner across.follows.user_id";
+    let (folder, output) = generate("across", args).unwrap();
+    let message = error(&output);
+    assert!(
+        message.contains("write that endpoint yourself"),
+        "{message}"
+    );
+
+    let version: u32 = psql("SHOW server_version_num").unwrap().parse().unwrap();
+    if version >= 180_000 {
+        psql("ALTER TABLE across.follows ALTER CONSTRAINT follows_followed_id_fkey NOT ENFORCED")
+            .unwrap();
+        let output = run(&folder, args).unwrap();
+        assert!(output.status.success(), "{}", error(&output));
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(printed.contains("does not enforce the foreign key follows_followed_id_fkey"));
+    }
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
 fn a_list_can_be_too_long_for_an_index() {
     psql(
         "DROP SCHEMA IF EXISTS lists CASCADE;

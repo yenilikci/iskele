@@ -40,7 +40,8 @@ CREATE INDEX ON loans (due);
 CREATE TABLE reviews (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     user_id bigint NOT NULL,
-    book_id uuid NOT NULL REFERENCES books ON DELETE CASCADE,
+    -- With `CASCADE`, everyone who deletes a book would delete the reviews of others.
+    book_id uuid NOT NULL REFERENCES books,
     text varchar(1000) NOT NULL,
     UNIQUE (user_id, book_id),
     UNIQUE (user_id, id)

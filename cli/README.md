@@ -62,9 +62,11 @@ Each endpoint documents only the errors that its own columns can cause.
   }
   ```
 
-  Once a table has an owner, every other one needs an `--owner` or a `--shared`, so that you cannot forget one. Everyone who passes the guard can read and change all rows of a shared table.
+  Once a table has an owner, every other one needs an `--owner` or a `--shared`, so that you cannot forget one. Everyone who passes the guard can read, change and delete all rows of a shared table.
 
-  A foreign key to a table with an owner has to contain the owner, such as `FOREIGN KEY (user_id, review_id) REFERENCES reviews (user_id, id)`. Otherwise a user could refer to a row of somebody else, and the program stops and prints the SQL that changes it. It only knows the tables that you name.
+  A foreign key to a table with an owner has to contain the owner, such as `FOREIGN KEY (user_id, review_id) REFERENCES reviews (user_id, id)`. Otherwise a user could refer to a row of somebody else, and the program stops. It prints the SQL that changes the key, if a key can prevent it. It only knows the owners of the tables that you name, and warns you about a key to another table.
+
+  A request can also reach the rows of others through a foreign key. If `reviews.book_id` has `ON DELETE CASCADE`, deleting a shared book deletes the reviews of everybody. The API then has no `DELETE` for books, and the program says so. In the same way, `PATCH` leaves a column out if `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT` passes its change on.
 - **Which columns.** `--hide users.notes` leaves a column out. A column whose name looks like a secret, such as `password_hash` or `accessKey`, needs a `--hide` or a `--show`. The program only knows common English names, so check the others yourself. The document does not name a rule that a hidden column is part of: its code is `conflict` or `rule_broken`.
 
 ## Limits
@@ -73,11 +75,11 @@ Each endpoint documents only the errors that its own columns can cause.
 - A table needs a primary key, or a unique index on columns that are never `null`. It cannot have arrays, JSON or `bytea` in it.
 - A list is always in the order of the primary key, and a filter only finds equal values.
 - `bytea` is Base64 in the API.
-- With `--owner`, a rule that is the same for all users, such as `UNIQUE (title)`, tells a user that somebody else has the value. The program warns you; `UNIQUE (user_id, title)` does not. There are no administrators or teams, and a row whose owner is `null` belongs to nobody.
+- With `--owner`, a rule that is the same for all users, such as `UNIQUE (title)`, tells a user that somebody else has the value. So does a 409 `in_use` for a shared row that the row of somebody else refers to. The program warns you about both; `UNIQUE (user_id, title)` tells nothing. There are no administrators or teams, and a row whose owner is `null` belongs to nobody.
 - Not supported yet: domains, ranges, and arrays of enums or `bytea`. Leave such a column out with `--hide`.
 - Views and partitioned tables are not supported.
 - A `numeric` value can have at most 28 digits, because of `rust_decimal`.
-- An error that a trigger raises becomes a 500.
+- An error that a trigger raises becomes a 500. The program does not know what a trigger does, such as change the rows of another user.
 - `null` in a create request means the default, if the column has one.
 
 ## License

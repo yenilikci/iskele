@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use crate::db::{Column, Constraint, EnumType, Kind, Reference, Rule, Table};
+use crate::db::{Column, Constraint, EnumType, Kind, Rule, Table};
 use crate::name::{pascal, singular, snake, type_name};
 
 /// The first line of every generated file. Files without it are never overwritten.
@@ -151,10 +151,13 @@ fn enum_type(kind: &EnumType) -> String {
     out
 }
 
-/// Renames the types that would have the same name as a row, such as the type
-/// `genre` next to the table `genres`.
+/// Renames the types that would have the same name as a row or as the trait for
+/// the owner, such as the type `genre` next to the table `genres`.
 pub(crate) fn separate_names(tables: &mut [Table]) {
-    let rows: HashSet<String> = tables.iter().map(row_name).collect();
+    let mut rows: HashSet<String> = tables.iter().map(row_name).collect();
+    if tables.iter().any(|table| table.owner.is_some()) {
+        rows.insert("Owner".to_owned()); // the trait in `mod.rs`
+    }
     for column in tables.iter_mut().flat_map(|table| &mut table.columns) {
         if let Kind::Enum(kind) = &mut column.kind
             && rows.contains(&kind.rust)
@@ -187,8 +190,9 @@ fn written(table: &Table) -> impl Iterator<Item = &Column> {
 }
 
 /// The columns that a client can change.
-fn changes(table: &Table) -> impl Iterator<Item = &Column> {
-    inputs(table).filter(|column| !table.key.contains(&column.name))
+pub(crate) fn changes(table: &Table) -> impl Iterator<Item = &Column> {
+    inputs(table)
+        .filter(|column| !table.key.contains(&column.name) && !table.fixed.contains(&column.name))
 }
 
 /// The columns that a list can be filtered by. Without an index, a filter
@@ -260,7 +264,9 @@ pub(crate) fn table(table: &Table, options: &Options) -> String {
     if can_update {
         update_handler(&mut out, table, &names, options);
     }
-    delete_handler(&mut out, table, &names, options);
+    if !table.no_delete {
+        delete_handler(&mut out, table, &names, options);
+    }
     errors(&mut out, table, &names, can_create, can_update);
     out
 }
@@ -277,6 +283,11 @@ fn routes(out: &mut String, table: &Table, names: &Names, can_create: bool, can_
     } else {
         String::new()
     };
+    let delete = if table.no_delete {
+        String::new()
+    } else {
+        format!(".delete(delete_{one})")
+    };
     let key = key_path(table);
     line!(out, "/// The routes of the table `{}`.", table.name);
     line!(out, "pub(super) fn router() -> Router<PgPool> {{");
@@ -284,7 +295,7 @@ fn routes(out: &mut String, table: &Table, names: &Names, can_create: bool, can_
     line!(out, ".route(\"/{many}\", get(list_{many}){create})");
     line!(
         out,
-        ".route(\"/{many}/{key}\", get(get_{one}){update}.delete(delete_{one}))"
+        ".route(\"/{many}/{key}\", get(get_{one}){update}{delete})"
     );
     line!(out, "}}");
 }
@@ -771,28 +782,28 @@ impl Failure {
                 "the row breaks a rule of the table".to_owned(),
                 cause,
             ),
-            Rule::Unique | Rule::Conflict if secret => Self::new(
+            Rule::Unique { .. } | Rule::Conflict(_) if secret => Self::new(
                 409,
                 "conflict".to_owned(),
                 "The row conflicts with another one.".to_owned(),
                 "the row conflicts with another one".to_owned(),
                 cause,
             ),
-            Rule::Unique => Self::new(
+            Rule::Unique { .. } => Self::new(
                 409,
                 format!("{code}_taken"),
                 format!("Another {} has the same `{list}`.", names.one),
                 format!("another {} has the same {words}", names.one),
                 cause,
             ),
-            Rule::Conflict => Self::new(
+            Rule::Conflict(_) => Self::new(
                 409,
                 snake(name),
                 format!("The row conflicts with another one, by the rule `{name}`."),
                 format!("the row conflicts with another one, by the rule {name}"),
                 cause,
             ),
-            Rule::ForeignKey(Reference { table, .. }) => Self::new(
+            Rule::ForeignKey(table) => Self::new(
                 422,
                 format!("{code}_unknown"),
                 format!("No row of `{table}` has this `{list}`."),
@@ -848,15 +859,16 @@ fn errors(out: &mut String, table: &Table, names: &Names, can_create: bool, can_
         let columns: Vec<&Column> = changes(table).collect();
         failures = vec![Failure::not_found(names, table)];
         failures.extend(write_failures(table, names, &columns));
-        if columns
+        if table
+            .update_blocked
             .iter()
-            .any(|c| table.update_blocked.contains(&c.name))
+            .any(|name| is_written(table, &columns, name))
         {
             failures.push(Failure::in_use(names, "Other rows refer to the old value."));
         }
         error_enum(out, table, &format!("Update{row}Error"), failures);
     }
-    if table.delete_blocked {
+    if table.delete_blocked && !table.no_delete {
         failures = vec![
             Failure::not_found(names, table),
             Failure::in_use(names, "Other rows refer to it."),
@@ -865,19 +877,28 @@ fn errors(out: &mut String, table: &Table, names: &Names, can_create: bool, can_
     }
 }
 
+/// Whether writing the columns can give this one a new value.
+fn is_written(table: &Table, columns: &[&Column], name: &str) -> bool {
+    let sent = |source: &str| columns.iter().any(|column| column.name == source);
+    table.sources(name).any(sent)
+}
+
 /// How writing these columns can fail, other than on a missing row.
 fn write_failures(table: &Table, names: &Names, columns: &[&Column]) -> Vec<Failure> {
-    let written = |name: &String| columns.iter().any(|column| column.name == *name);
+    let written = |name: &String| is_written(table, columns, name);
     let mut failures: Vec<Failure> = Vec::new();
     for constraint in &table.constraints {
         // An index on expressions does not say which columns it uses.
-        let unclear = constraint.columns.is_empty() || matches!(constraint.rule, Rule::Conflict);
+        let unclear = constraint.columns.is_empty() || matches!(constraint.rule, Rule::Conflict(_));
         if !unclear && !constraint.columns.iter().any(written) {
             continue;
         }
         // No two rows have the same key, so they cannot have the same key and more.
         let has_key = table.key.iter().all(|k| constraint.columns.contains(k));
-        if matches!(constraint.rule, Rule::Unique) && has_key && !table.key.iter().any(written) {
+        if matches!(constraint.rule, Rule::Unique { .. })
+            && has_key
+            && !table.key.iter().any(written)
+        {
             continue;
         }
         let failure = Failure::of_constraint(constraint, table, names);

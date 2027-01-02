@@ -8,11 +8,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
-- `--owner reviews.user_id`: a user only reaches their own rows, and the row of somebody else is a 404. Your guard implements the trait `Owner` in `mod.rs`. Every other table then needs an `--owner` or a `--shared`, and a foreign key to a table with an owner has to contain the owner.
+- `--owner reviews.user_id`: a user only reaches their own rows, and the row of somebody else is a 404. Your guard implements the trait `Owner` in `mod.rs`. Every other table then needs an `--owner` or a `--shared`, and a foreign key to a table with an owner has to contain the owner. A `DELETE` or a field of `PATCH` that would reach the rows of others through a foreign key is left out.
+- A note if a table has no `POST` because a client cannot set any of its columns.
 
 ### Fixed
 
 - The document no longer has an error for a unique index that contains the whole key and more, such as `UNIQUE (author_id, id)`, if a client cannot set the key. It could not happen.
+- A value that breaks a rule of a generated column, such as `email_lower ... GENERATED ALWAYS AS (lower(email)) STORED UNIQUE`, is a documented 409 or 422. It was a 500.
 
 ## [0.2.2] - 2027-01-02
 
