@@ -12,6 +12,11 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # The versions that cli/README.md names.
+        postgresql: [14, 16, 17, 18]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
@@ -25,7 +30,13 @@ jobs:
         run: |
           command -v cargo-deny && command -v typos || $(sed -n 's/^install="\(.*\)"/\1/p' scripts/check.sh)
           rustup toolchain install "$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" --profile minimal
+      - name: Install PostgreSQL ${{ matrix.postgresql }}
+        run: |
           sudo apt-get update
-          sudo apt-get install --yes postgresql
-          ls -d /usr/lib/postgresql/*/bin | tail -n 1 >> "$GITHUB_PATH"
+          sudo apt-get install --yes postgresql-common
+          # Ubuntu has only one version. This adds the packages of the project itself.
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install --yes postgresql-${{ matrix.postgresql }}
+          echo "/usr/lib/postgresql/${{ matrix.postgresql }}/bin" >> "$GITHUB_PATH"
+      - run: postgres --version | grep -F ' ${{ matrix.postgresql }}.'
       - run: scripts/check.sh
