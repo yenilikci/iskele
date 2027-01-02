@@ -127,8 +127,10 @@ fn reference(
     }
     let columns = key.columns.join(", ");
     let Some(referred) = find(tables, &key.referred) else {
-        let has_owner = table.owner.iter().any(|own| key.columns.contains(own));
-        return Ok((!has_owner).then(|| {
+        // Under another name, it may not be the user that the other row belongs to.
+        let mut pairs = key.columns.iter().zip(&key.referred_columns);
+        let has_owner = pairs.any(|(own, other)| table.owner.as_ref() == Some(own) && own == other);
+        return Ok((!has_owner && !key.is_copy()).then(|| {
             format!(
                 "warning: {} ({columns}) refers to {}, which has no `--table`; if its rows belong to users, they can refer to those of each other",
                 key.table, key.referred

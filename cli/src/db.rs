@@ -173,6 +173,8 @@ pub(crate) struct ForeignKey {
     pub(crate) on_update: String,
     /// What `SET NULL` and `SET DEFAULT` set if the other row is deleted.
     pub(crate) set_columns: Vec<String>,
+    /// Those of `columns` that have a default.
+    pub(crate) defaults: Vec<String>,
     /// Since PostgreSQL 18, a constraint can be there only to be read.
     pub(crate) enforced: bool,
     /// Whether it is about a time, which needs PostgreSQL 18, too.
@@ -183,6 +185,36 @@ pub(crate) struct ForeignKey {
     pub(crate) validated: bool,
     /// Whether PostgreSQL made it for a partition, from the one of the whole table.
     pub(crate) inherited: bool,
+    /// Whether that is in the partition, so its table is a part of another one.
+    pub(crate) in_partition: bool,
+}
+
+impl ForeignKey {
+    /// Whether this is only a copy for a partition of the referred table. The
+    /// key to the whole table is there, too.
+    pub(crate) fn is_copy(&self) -> bool {
+        self.inherited && !self.in_partition
+    }
+}
+
+/// A unique index or an `EXCLUDE`, of any table.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct UniqueRule {
+    /// The name as SQL needs it.
+    pub(crate) table: String,
+    /// The columns that it uses, also in an expression.
+    pub(crate) columns: Vec<String>,
+    /// Only rows with the same values in these columns can conflict.
+    pub(crate) same: Vec<String>,
+}
+
+/// Before PostgreSQL 15, changing such a column can move the row to another
+/// partition, and the foreign keys then see that it is deleted.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct Partitioned {
+    /// The name as SQL needs it.
+    pub(crate) table: String,
+    pub(crate) columns: Vec<String>,
 }
 
 /// A column that PostgreSQL computes, and those that it comes from.
@@ -200,13 +232,68 @@ pub(crate) struct Computed {
 pub(crate) struct Links {
     pub(crate) keys: Vec<ForeignKey>,
     pub(crate) computed: Vec<Computed>,
+    pub(crate) rules: Vec<UniqueRule>,
+    pub(crate) partitioned: Vec<Partitioned>,
 }
 
 pub(crate) async fn links(db: &mut PgConnection) -> Result<Links, sqlx::Error> {
     Ok(Links {
         keys: foreign_keys(db).await?,
         computed: computed(db).await?,
+        rules: unique_rules(db).await?,
+        partitioned: partitioned(db).await?,
     })
+}
+
+async fn unique_rules(db: &mut PgConnection) -> Result<Vec<UniqueRule>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS table,
+            ARRAY(
+                SELECT a.attname::text FROM pg_attribute a
+                WHERE a.attrelid = c.oid AND a.attnum = ANY (i.indkey::int2[])
+                UNION
+                SELECT a.attname::text
+                FROM pg_depend d
+                JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+                WHERE d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid
+                    AND d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid
+                    AND a.attnum > 0
+            ) AS columns,
+            ARRAY(
+                SELECT a.attname::text
+                FROM unnest(i.indkey::int2[], x.conexclop) WITH ORDINALITY
+                    AS k(number, operator, position)
+                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.number
+                LEFT JOIN pg_operator o ON o.oid = k.operator
+                WHERE k.position <= i.indnkeyatts AND (x.oid IS NULL OR o.oprname = '=')
+            ) AS same
+        FROM pg_index i
+        JOIN pg_class c ON c.oid = i.indrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+        LEFT JOIN pg_constraint x ON x.conindid = i.indexrelid AND x.contype = 'x'
+        WHERE (i.indisunique OR x.oid IS NOT NULL) AND c.relkind IN ('r', 'p')
+            AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%'
+        ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await
+}
+
+async fn partitioned(db: &mut PgConnection) -> Result<Vec<Partitioned>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS table,
+            ARRAY(
+                SELECT a.attname::text FROM pg_attribute a
+                WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                    -- 0 is an expression, which can use any column.
+                    AND (a.attnum = ANY (p.partattrs::int2[]) OR 0 = ANY (p.partattrs::int2[]))
+            ) AS columns
+        FROM pg_partitioned_table p
+        JOIN pg_class c ON c.oid = p.partrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE current_setting('server_version_num')::int < 150000
+        ORDER BY 1",
+    )
+    .fetch_all(db)
+    .await
 }
 
 async fn computed(db: &mut PgConnection) -> Result<Vec<Computed>, sqlx::Error> {
@@ -243,11 +330,18 @@ async fn foreign_keys(db: &mut PgConnection) -> Result<Vec<ForeignKey>, sqlx::Er
                 FROM jsonb_array_elements_text(to_jsonb(c) -> 'confdelsetcols') AS s(number)
                 JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = s.number::int2
             ) ELSE own.names END AS set_columns,
+            ARRAY(
+                SELECT a.attname::text
+                FROM pg_attrdef d
+                JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+                WHERE d.adrelid = c.conrelid AND d.adnum = ANY (c.conkey)
+            ) AS defaults,
             to_jsonb(c) ->> 'conenforced' IS DISTINCT FROM 'false' AS enforced,
             to_jsonb(c) ->> 'conperiod' IS NOT DISTINCT FROM 'true' AS period,
             c.confmatchtype = 'f' AS match_full,
             c.condeferrable AS deferrable, c.condeferred AS deferred,
-            c.convalidated AS validated, c.conparentid <> 0 AS inherited
+            c.convalidated AS validated, c.conparentid <> 0 AS inherited,
+            c.conparentid <> 0 AND t.relispartition AS in_partition
         FROM pg_constraint c
         JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace tn ON tn.oid = t.relnamespace
         JOIN pg_class r ON r.oid = c.confrelid JOIN pg_namespace rn ON rn.oid = r.relnamespace

@@ -550,6 +550,14 @@ fn a_change_is_followed_to_the_end() {
         CREATE TABLE chain.orders (id int, user_id int, PRIMARY KEY (user_id, id));
         CREATE TABLE chain.lines (
             id int,
+            user_id int,
+            order_id int,
+            PRIMARY KEY (user_id, id),
+            FOREIGN KEY (user_id, order_id) REFERENCES chain.orders ON DELETE CASCADE
+        );
+        -- The seller may have the row, and not the buyer.
+        CREATE TABLE chain.parcels (
+            id int,
             buyer int,
             order_id int,
             PRIMARY KEY (buyer, id),
@@ -559,8 +567,10 @@ fn a_change_is_followed_to_the_end() {
             id int,
             user_id int,
             line_id int,
+            parcel_id int,
             PRIMARY KEY (user_id, id),
-            FOREIGN KEY (user_id, line_id) REFERENCES chain.lines ON DELETE CASCADE
+            FOREIGN KEY (user_id, line_id) REFERENCES chain.lines ON DELETE CASCADE,
+            FOREIGN KEY (user_id, parcel_id) REFERENCES chain.parcels (buyer, id)
         );",
     )
     .unwrap();
@@ -578,10 +588,12 @@ fn a_change_is_followed_to_the_end() {
         "PATCH for chain.products leaves code out",
         // Nobody knows who the labels belong to.
         "a DELETE for chain.products also reaches the rows of chain.labels, without a `--table`",
+        "a DELETE for chain.orders also reaches the rows of chain.parcels, without a `--table`",
+        "chain.gifts (user_id, parcel_id) refers to chain.parcels, which has no `--table`",
     ] {
         assert!(printed.contains(message), "{message}: {printed}");
     }
-    assert!(!printed.contains("DELETE for chain.orders"), "{printed}");
+    assert!(!printed.contains("chain.lines"), "{printed}");
     let read = |file| fs::read_to_string(folder.join("src/api").join(file)).unwrap();
     for file in ["products.rs", "orders.rs"] {
         assert!(read(file).contains("DELETE FROM"), "{file}");
@@ -672,6 +684,144 @@ fn the_sql_for_a_foreign_key_says_what_it_cannot_do() {
         message.contains("write that endpoint yourself"),
         "{message}"
     );
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn a_value_that_goes_on_meets_no_row_of_others() {
+    psql(
+        "DROP SCHEMA IF EXISTS meets CASCADE;
+        CREATE SCHEMA meets;
+        CREATE TABLE meets.notes (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int NOT NULL,
+            code text NOT NULL,
+            label text NOT NULL,
+            place text NOT NULL,
+            area text NOT NULL,
+            UNIQUE (user_id, code),
+            UNIQUE (user_id, label),
+            UNIQUE (user_id, place),
+            UNIQUE (user_id, area)
+        );
+        CREATE TABLE meets.secrets (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int NOT NULL,
+            label text NOT NULL UNIQUE
+        );
+        -- It is not published, but its error tells of the codes of everybody.
+        CREATE TABLE meets.parts (
+            id int PRIMARY KEY,
+            user_id int NOT NULL,
+            code text UNIQUE,
+            FOREIGN KEY (user_id, code) REFERENCES meets.notes (user_id, code) ON UPDATE CASCADE
+        );
+        CREATE TABLE meets.tags (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int NOT NULL,
+            label text REFERENCES meets.secrets (label),
+            FOREIGN KEY (user_id, label) REFERENCES meets.notes (user_id, label)
+                ON UPDATE CASCADE
+        );
+        CREATE TABLE meets.maps (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int,
+            place text,
+            area text,
+            UNIQUE (user_id, area),
+            FOREIGN KEY (user_id, place) REFERENCES meets.notes (user_id, place)
+                ON UPDATE SET NULL,
+            FOREIGN KEY (user_id, area) REFERENCES meets.notes (user_id, area)
+                ON UPDATE CASCADE
+        );",
+    )
+    .unwrap();
+    let args = "--guard crate::Me --table meets.notes --owner meets.notes.user_id
+        --table meets.secrets --owner meets.secrets.user_id
+        --table meets.tags --owner meets.tags.user_id --hide meets.tags.label
+        --table meets.maps --owner meets.maps.user_id";
+    let (folder, output) = generate("meets", args).unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+    let printed = String::from_utf8_lossy(&output.stdout);
+    for message in [
+        "leaves code out, because the change goes on to rows of meets.parts",
+        "leaves label out, because the change goes on to rows of meets.tags",
+        "rows of meets.maps; `ON UPDATE CASCADE` leaves the owner as it is",
+    ] {
+        assert!(printed.contains(message), "{message}: {printed}");
+    }
+    // The rule and the key have the user, so the area stays.
+    assert!(!printed.contains("area"), "{printed}");
+    let notes = fs::read_to_string(folder.join("src/api/notes.rs")).unwrap();
+    let (_, changes) = notes.split_once("struct NoteChanges {").unwrap();
+    let fields: Vec<&str> = changes
+        .split_once("\n}")
+        .unwrap()
+        .0
+        .trim()
+        .lines()
+        .collect();
+    assert_eq!(fields, ["pub(crate) area: Option<String>,"]);
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn a_delete_reaches_rows_that_are_in_another_table_too() {
+    psql(
+        "DROP SCHEMA IF EXISTS moves CASCADE;
+        CREATE SCHEMA moves;
+        CREATE TABLE moves.reviews (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int NOT NULL,
+            UNIQUE (user_id, id)
+        );
+        CREATE TABLE moves.notes (id int PRIMARY KEY, user_id int NOT NULL);
+        -- The reviewer is not the one that the note belongs to.
+        CREATE TABLE moves.old_notes (
+            reviewer int,
+            review_id int,
+            FOREIGN KEY (reviewer, review_id) REFERENCES moves.reviews (user_id, id)
+                ON DELETE CASCADE
+        ) INHERITS (moves.notes);
+        CREATE TABLE moves.categories (id int PRIMARY KEY, code text NOT NULL UNIQUE);
+        CREATE TABLE moves.items (
+            id int,
+            code text REFERENCES moves.categories (code) ON UPDATE CASCADE,
+            PRIMARY KEY (code, id)
+        ) PARTITION BY LIST (code);
+        CREATE TABLE moves.items_a PARTITION OF moves.items FOR VALUES IN ('a');
+        CREATE TABLE moves.items_b PARTITION OF moves.items FOR VALUES IN ('b');
+        CREATE TABLE moves.votes (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int NOT NULL,
+            code text,
+            item_id int,
+            FOREIGN KEY (code, item_id) REFERENCES moves.items ON DELETE CASCADE
+        );
+        -- Nobody can delete the category that the others fall back to.
+        CREATE TABLE moves.pages (
+            id int PRIMARY KEY,
+            category_id int DEFAULT 1 REFERENCES moves.categories ON DELETE SET DEFAULT
+        );",
+    )
+    .unwrap();
+    let args = "--guard crate::Me --table moves.reviews --owner moves.reviews.user_id
+        --table moves.notes --owner moves.notes.user_id
+        --table moves.categories --shared moves.categories
+        --table moves.votes --owner moves.votes.user_id";
+    let (folder, output) = generate("moves", args).unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+    let printed = String::from_utf8_lossy(&output.stdout);
+    let message = "no DELETE for moves.reviews, because it would also delete or change rows of moves.old_notes";
+    assert!(printed.contains(message), "{printed}");
+    // Before PostgreSQL 15, a row that goes to another partition is deleted from its own.
+    let version: u32 = psql("SHOW server_version_num").unwrap().parse().unwrap();
+    let leaves_out = printed.contains("PATCH for moves.categories leaves code out");
+    assert_eq!(leaves_out, version < 150_000, "{printed}");
+    assert!(!printed.contains("moves.items_a"), "{printed}");
+    let categories = fs::read_to_string(folder.join("src/api/categories.rs")).unwrap();
+    let (_, delete) = categories.split_once("enum DeleteCategoryError {").unwrap();
+    assert!(delete.split_once("\n}").unwrap().0.contains("in_use"));
 }
 
 #[test]
