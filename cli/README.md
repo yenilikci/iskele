@@ -44,7 +44,7 @@ Each endpoint documents only the errors that its own columns can cause.
 ## What you decide
 
 - **Which tables.** Nothing is published unless you name it with `--table`.
-- **Who has access.** `--guard` puts an extractor of yours in front of every handler. It decides who gets in, but not which rows they see: everyone who passes it can read and change all rows. Without it, the API is open to everyone, and the program warns you. The shortest guard is `iskele::Auth` under a name of your own:
+- **Who has access.** `--guard` puts an extractor of yours in front of every handler. It decides who gets in. Which rows they reach is up to `--owner`: without it, everyone who passes the guard can read and change all rows. Without a guard, the API is open to everyone, and the program warns you. The shortest guard is `iskele::Auth` under a name of your own:
 
   ```rust
   // src/auth.rs, for `--guard crate::auth::CurrentUser`
@@ -52,6 +52,19 @@ Each endpoint documents only the errors that its own columns can cause.
   ```
 
   `User` implements `iskele::Authenticate`, which finds the user of a token.
+- **Who owns a row.** With `--owner reviews.user_id`, a user only reaches the rows that have their own `user_id`. The row of somebody else is a 404, as if it did not exist. The server sets the column in a new row, and no client can change it. Your guard says what it is:
+
+  ```rust
+  impl crate::api::Owner<i64> for CurrentUser {
+      fn owner(&self) -> i64 {
+          self.0.id
+      }
+  }
+  ```
+
+  Once a table has an owner, every other one needs an `--owner` or a `--shared`, so that you cannot forget one. Everyone who passes the guard can read and change all rows of a shared table.
+
+  A foreign key to a table with an owner has to contain the owner, such as `FOREIGN KEY (user_id, review_id) REFERENCES reviews (user_id, id)`. Otherwise a user could refer to a row of somebody else, and the program stops and prints the SQL that changes it. It only knows the tables that you name.
 - **Which columns.** `--hide users.notes` leaves a column out. A column whose name looks like a secret, such as `password_hash` or `accessKey`, needs a `--hide` or a `--show`. The program only knows common English names, so check the others yourself. The document does not name a rule that a hidden column is part of: its code is `conflict` or `rule_broken`.
 
 ## Limits
@@ -60,6 +73,7 @@ Each endpoint documents only the errors that its own columns can cause.
 - A table needs a primary key, or a unique index on columns that are never `null`. It cannot have arrays, JSON or `bytea` in it.
 - A list is always in the order of the primary key, and a filter only finds equal values.
 - `bytea` is Base64 in the API.
+- With `--owner`, a rule that is the same for all users, such as `UNIQUE (title)`, tells a user that somebody else has the value. The program warns you; `UNIQUE (user_id, title)` does not. There are no administrators or teams, and a row whose owner is `null` belongs to nobody.
 - Not supported yet: domains, ranges, and arrays of enums or `bytea`. Leave such a column out with `--hide`.
 - Views and partitioned tables are not supported.
 - A `numeric` value can have at most 28 digits, because of `rust_decimal`.

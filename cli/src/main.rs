@@ -4,6 +4,7 @@ mod check;
 mod code;
 mod db;
 mod name;
+mod owner;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -66,6 +67,14 @@ struct Generate {
     #[arg(long, value_name = "TABLE.COLUMN")]
     show: Vec<String>,
 
+    /// The column that says which user a row belongs to. Every user only reaches their own rows.
+    #[arg(long, value_name = "TABLE.COLUMN", requires = "guard")]
+    owner: Vec<String>,
+
+    /// A table without an owner: every user can read and change all its rows.
+    #[arg(long, value_name = "TABLE")]
+    shared: Vec<String>,
+
     /// An extractor that every handler takes first, such as `crate::auth::CurrentUser`.
     #[arg(long, value_name = "PATH", value_parser = rust_path)]
     guard: Option<String>,
@@ -96,12 +105,40 @@ enum Error {
         "{column} has the type {kind}, which is not supported yet; leave it out with `--hide {column}`"
     )]
     Type { column: String, kind: String },
-    #[error("no column is called {0}, so `--hide` or `--show` does nothing")]
+    #[error("no column is called {0}, so `--hide`, `--show` or `--owner` does nothing")]
     NoColumn(String),
     #[error("{0} is in the primary key, so it cannot be hidden")]
     HiddenKey(String),
     #[error("{0} looks like a secret; choose `--hide {0}` or `--show {0}`")]
     Secret(String),
+    #[error("no `--table {0}`, so `--shared {0}` does nothing")]
+    NoShared(String),
+    #[error("who can reach the rows of {0}? choose `--owner {0}.COLUMN` or `--shared {0}`")]
+    NoOwner(String),
+    #[error("{0} can only have one `--owner`, or a `--shared`")]
+    Owners(String),
+    #[error("{0} says who owns a row, so it cannot be hidden")]
+    HiddenOwner(String),
+    #[error(
+        "{0} cannot say who owns a row; it has to be an integer, a text or a UUID, and not one that the database sets"
+    )]
+    OwnerType(String),
+    #[error(
+        "{table} ({columns}) can refer to a row of another user; make the owner a part of the foreign key:\n{fix}"
+    )]
+    OtherOwner {
+        table: String,
+        columns: String,
+        fix: String,
+    },
+    #[error(
+        "{table} is shared, but ({columns}) refers to {referred}, which has an owner; hide the column, or give both tables an owner or neither"
+    )]
+    SharedReference {
+        table: String,
+        columns: String,
+        referred: String,
+    },
     #[error("{} exists, and iskele did not write it", .0.display())]
     Foreign(PathBuf),
     #[error("two tables would both be written to {}", .0.display())]
@@ -145,7 +182,9 @@ async fn generate(args: Generate) -> Result<(), Error> {
     };
     let mut tables = Vec::new();
     let mut unused: BTreeSet<&String> = args.hide.iter().chain(&args.show).collect();
-    for name in args.tables.iter().collect::<BTreeSet<_>>() {
+    unused.extend(&args.owner);
+    let names: BTreeSet<&String> = args.tables.iter().collect();
+    for &name in &names {
         let table = db::table(&mut db, name, &args.hide).await?;
         for column in &table.columns {
             let column = format!("{name}.{}", column.name);
@@ -165,6 +204,9 @@ async fn generate(args: Generate) -> Result<(), Error> {
     if let Some(column) = unused.first() {
         return Err(Error::NoColumn((*column).clone()));
     }
+
+    let names: Vec<_> = names.into_iter().collect();
+    owner::assign(&mut tables, &names, &args.owner, &args.shared)?;
 
     code::separate_names(&mut tables);
     let mut files: Vec<(PathBuf, String)> = Vec::new();
@@ -192,6 +234,14 @@ async fn generate(args: Generate) -> Result<(), Error> {
         println!("wrote {}", path.display());
     }
     println!("\nThe code needs these crates:\n{}", crates(&tables));
+    for table in &tables {
+        for rule in owner::shared_rules(table) {
+            println!(
+                "\nwarning: the rule {} of {} is the same for all users, so its error tells that another user has a value",
+                rule.name, table.sql
+            );
+        }
+    }
     if options.guard.is_none() {
         println!(
             "\nwarning: without `--guard`, everyone who reaches the API can read and change these tables"
@@ -248,6 +298,12 @@ fn command(args: &Generate) -> String {
     }
     for column in &args.show {
         add("show", column);
+    }
+    for column in &args.owner {
+        add("owner", column);
+    }
+    for table in &args.shared {
+        add("shared", table);
     }
     if let Some(guard) = &args.guard {
         add("guard", guard);

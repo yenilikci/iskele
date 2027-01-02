@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use crate::db::{Column, Constraint, EnumType, Kind, Rule, Table};
+use crate::db::{Column, Constraint, EnumType, Kind, Reference, Rule, Table};
 use crate::name::{pascal, singular, snake, type_name};
 
 /// The first line of every generated file. Files without it are never overwritten.
@@ -74,6 +74,22 @@ pub(crate) fn module(tables: &[Table], options: &Options) -> String {
             out,
             "fn from(error: sqlx::Error) -> Self {{ Self::Database(error) }}"
         );
+        line!(out, "}}");
+    }
+
+    if tables.iter().any(|table| table.owner.is_some()) {
+        line!(out);
+        line!(
+            out,
+            "/// The user who sends a request. The handlers only read and change the rows of this user."
+        );
+        line!(out, "/// Implement it for the guard.");
+        line!(out, "pub(crate) trait Owner<T> {{");
+        line!(
+            out,
+            "/// What the owner column has in the rows of this user."
+        );
+        line!(out, "fn owner(&self) -> T;");
         line!(out, "}}");
     }
 
@@ -153,12 +169,21 @@ fn row_name(table: &Table) -> String {
 }
 
 /// The columns that a client can set in a new row.
-fn inputs(table: &Table) -> impl Iterator<Item = &Column> {
+pub(crate) fn inputs(table: &Table) -> impl Iterator<Item = &Column> {
     let generated_key = |column: &Column| table.key == [&*column.name] && column.default.is_some();
-    table
-        .columns
-        .iter()
-        .filter(move |column| !column.read_only && !generated_key(column))
+    table.columns.iter().filter(move |column| {
+        !column.read_only && !generated_key(column) && !is_owner(table, column)
+    })
+}
+
+/// Whether the column says who owns the row. Only the server sets it.
+fn is_owner(table: &Table, column: &Column) -> bool {
+    table.owner.as_ref() == Some(&column.name)
+}
+
+/// The columns that a new row gets: those of the client, and then the owner.
+fn written(table: &Table) -> impl Iterator<Item = &Column> {
+    inputs(table).chain(table.owner())
 }
 
 /// The columns that a client can change.
@@ -172,6 +197,7 @@ fn filters(table: &Table) -> impl Iterator<Item = &Column> {
     table.columns.iter().filter(|column| {
         column.indexed
             && column.kind.is_simple()
+            && !is_owner(table, column)
             && table.key != [&*column.name]
             // These are the other parameters of the list.
             && column.name != "limit"
@@ -470,6 +496,7 @@ fn list_handler(out: &mut String, table: &Table, names: &Names, options: &Option
         ));
         line!(binds, ".bind(page.{})", snake(&column.name));
     }
+    conditions.extend(has_owner(table, limit + conditions.len()));
     let sql = format!(
         "SELECT {}\nFROM {}\nWHERE {}\nORDER BY {}\nLIMIT ${limit}",
         selected(table),
@@ -479,7 +506,7 @@ fn list_handler(out: &mut String, table: &Table, names: &Names, options: &Option
     );
     line!(out);
     line!(out, "async fn list_{many}(");
-    guard(out, options);
+    guard(out, table, options);
     line!(out, "State(pool): State<PgPool>,");
     line!(out, "Query(page): Query<{row}Page>,");
     let error = if lists_times(table) {
@@ -494,6 +521,7 @@ fn list_handler(out: &mut String, table: &Table, names: &Names, options: &Option
     }
     line!(out, ".bind(page.limit.unwrap_or(50))");
     out.push_str(&binds);
+    out.push_str(&bind_owner(table));
     line!(out, ".fetch_all(&pool).await?;");
     line!(out, "Ok(Json({many}))");
     line!(out, "}}");
@@ -504,7 +532,7 @@ fn create_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
         row, one, variable, ..
     } = names;
 
-    let values: Vec<String> = inputs(table)
+    let mut values: Vec<String> = inputs(table)
         .enumerate()
         .map(|(index, column)| {
             let value = parameter(index + 1, column);
@@ -514,16 +542,21 @@ fn create_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
             }
         })
         .collect();
+    values.extend(
+        table
+            .owner()
+            .map(|owner| parameter(values.len() + 1, owner)),
+    );
     let sql = format!(
         "INSERT INTO {}\n    ({})\nVALUES\n    ({})\nRETURNING {}",
         table.sql,
-        wrapped(inputs(table).map(|column| column.sql.as_str())),
+        wrapped(written(table).map(|column| column.sql.as_str())),
         wrapped(values.iter().map(String::as_str)),
         selected(table),
     );
     line!(out);
     line!(out, "async fn create_{one}(");
-    guard(out, options);
+    guard(out, table, options);
     line!(out, "State(pool): State<PgPool>,");
     line!(out, "Json(new): Json<New{row}>,");
     line!(out, ") -> Result<Created<{row}>, Create{row}Error> {{");
@@ -531,6 +564,7 @@ fn create_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
     for column in inputs(table) {
         line!(out, ".bind(new.{})", snake(&column.name));
     }
+    out.push_str(&bind_owner(table));
     line!(out, ".fetch_one(&pool).await?;");
     line!(out, "Ok(Created({variable}))");
     line!(out, "}}");
@@ -544,16 +578,17 @@ fn get_handler(out: &mut String, table: &Table, names: &Names, options: &Options
         "SELECT {}\nFROM {}\nWHERE {}",
         selected(table),
         table.sql,
-        has_key(table),
+        is_row(table, table.key.len() + 1),
     );
     line!(out);
     line!(out, "async fn get_{one}(");
-    guard(out, options);
+    guard(out, table, options);
     line!(out, "State(pool): State<PgPool>,");
     line!(out, "Path(id): Path<{}>,", key_type(table));
     line!(out, ") -> Result<Json<{row}>, Get{row}Error> {{");
     line!(out, "let {variable} = sqlx::query_as({})", literal(&sql));
-    line!(out, "{}.fetch_one(&pool).await?;", bind_key(table));
+    line!(out, "{}{}", bind_key(table), bind_owner(table));
+    line!(out, ".fetch_one(&pool).await?;");
     line!(out, "Ok(Json({variable}))");
     line!(out, "}}");
 }
@@ -591,12 +626,12 @@ fn update_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
         "UPDATE {}\nSET {}\nWHERE {}\nRETURNING {}",
         table.sql,
         sets.join(",\n    "),
-        has_key(table),
+        is_row(table, index + 1),
         selected(table),
     );
     line!(out);
     line!(out, "async fn update_{one}(");
-    guard(out, options);
+    guard(out, table, options);
     line!(out, "State(pool): State<PgPool>,");
     line!(out, "Path(id): Path<{}>,", key_type(table));
     line!(out, "Json(changes): Json<{row}Changes>,");
@@ -604,6 +639,7 @@ fn update_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
     line!(out, "let {variable} = sqlx::query_as({})", literal(&sql));
     line!(out, "{}", bind_key(table));
     out.push_str(&binds);
+    out.push_str(&bind_owner(table));
     line!(out, ".fetch_one(&pool).await?;");
     line!(out, "Ok(Json({variable}))");
     line!(out, "}}");
@@ -619,19 +655,20 @@ fn delete_handler(out: &mut String, table: &Table, names: &Names, options: &Opti
     let sql = format!(
         "DELETE FROM {} WHERE {} RETURNING 1",
         table.sql,
-        has_key(table),
+        is_row(table, table.key.len() + 1),
     );
     line!(out);
     line!(out, "async fn delete_{one}(");
-    guard(out, options);
+    guard(out, table, options);
     line!(out, "State(pool): State<PgPool>,");
     line!(out, "Path(id): Path<{}>,", key_type(table));
     line!(out, ") -> Result<NoContent, {error}{row}Error> {{");
     line!(
         out,
-        "sqlx::query({}){}.fetch_one(&pool).await?;",
+        "sqlx::query({}){}{}.fetch_one(&pool).await?;",
         literal(&sql),
-        bind_key(table)
+        bind_key(table),
+        bind_owner(table)
     );
     line!(out, "Ok(NoContent)");
     line!(out, "}}");
@@ -755,7 +792,7 @@ impl Failure {
                 format!("the row conflicts with another one, by the rule {name}"),
                 cause,
             ),
-            Rule::ForeignKey(table) => Self::new(
+            Rule::ForeignKey(Reference { table, .. }) => Self::new(
                 422,
                 format!("{code}_unknown"),
                 format!("No row of `{table}` has this `{list}`."),
@@ -799,7 +836,7 @@ fn errors(out: &mut String, table: &Table, names: &Names, can_create: bool, can_
         error_enum(out, table, &format!("List{row}Error"), failures);
     }
     if can_create {
-        let columns: Vec<&Column> = inputs(table).collect();
+        let columns: Vec<&Column> = written(table).collect();
         let failures = write_failures(table, names, &columns);
         error_enum(out, table, &format!("Create{row}Error"), failures);
     }
@@ -836,6 +873,11 @@ fn write_failures(table: &Table, names: &Names, columns: &[&Column]) -> Vec<Fail
         // An index on expressions does not say which columns it uses.
         let unclear = constraint.columns.is_empty() || matches!(constraint.rule, Rule::Conflict);
         if !unclear && !constraint.columns.iter().any(written) {
+            continue;
+        }
+        // No two rows have the same key, so they cannot have the same key and more.
+        let has_key = table.key.iter().all(|k| constraint.columns.contains(k));
+        if matches!(constraint.rule, Rule::Unique) && has_key && !table.key.iter().any(written) {
             continue;
         }
         let failure = Failure::of_constraint(constraint, table, names);
@@ -966,9 +1008,10 @@ fn error_enum(out: &mut String, table: &Table, name: &str, mut failures: Vec<Fai
     line!(out, "}}");
 }
 
-fn guard(out: &mut String, options: &Options) {
+fn guard(out: &mut String, table: &Table, options: &Options) {
     if let Some(guard) = &options.guard {
-        line!(out, "_: {guard},");
+        let name = if table.owner.is_some() { "user" } else { "_" };
+        line!(out, "{name}: {guard},");
     }
 }
 
@@ -1031,13 +1074,29 @@ fn key_list(table: &Table) -> String {
     columns.join(", ")
 }
 
-/// The condition for one row. The key is in the first parameters.
-fn has_key(table: &Table) -> String {
+/// The condition for one row. The key is in the first parameters, and the owner
+/// in this one.
+fn is_row(table: &Table, owner: usize) -> String {
     let conditions: Vec<_> = (1..)
         .zip(key_columns(table))
         .map(|(index, key)| format!("{} = {}", key.sql, parameter(index, key)))
+        .chain(has_owner(table, owner))
         .collect();
     conditions.join(" AND ")
+}
+
+/// The condition for the rows of the user. The owner is in this parameter.
+fn has_owner(table: &Table, index: usize) -> Option<String> {
+    let owner = table.owner()?;
+    Some(format!("{} = {}", owner.sql, parameter(index, owner)))
+}
+
+/// Binds the owner. It is always the last parameter.
+fn bind_owner(table: &Table) -> String {
+    table.owner().map_or_else(String::new, |owner| {
+        let kind = rust_type(&owner.kind);
+        format!(".bind(super::Owner::<{kind}>::owner(&user))\n")
+    })
 }
 
 /// The key in the path of a route, such as `{id}`.

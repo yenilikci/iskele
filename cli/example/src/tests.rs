@@ -19,10 +19,14 @@ async fn pool() -> PgPool {
 
 /// Sends a request with the token, and returns the status and the body.
 async fn send(app: &Router, method: &str, uri: &str, body: Value) -> (u16, Value) {
+    send_as(app, "demo", method, uri, body).await
+}
+
+async fn send_as(app: &Router, token: &str, method: &str, uri: &str, body: Value) -> (u16, Value) {
     let request = Request::builder()
         .method(method)
         .uri(uri)
-        .header("authorization", "Bearer demo")
+        .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
@@ -62,7 +66,8 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
     assert_eq!(status, 201, "{notes}");
     let mut second = book.clone();
     second["title"] = json!("More notes");
-    assert_eq!(send(&app, "POST", "/books", second).await.0, 201);
+    let (status, more) = send(&app, "POST", "/books", second).await;
+    assert_eq!(status, 201, "{more}");
 
     let loan = json!({ "book_id": notes["id"], "reader": "Ada", "due": "2030-01-01" });
     assert_eq!(send(&app, "POST", "/loans", loan.clone()).await.0, 201);
@@ -80,13 +85,7 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
         ("/loans", LOAN, &loan_uri),
         ("/covers", COVER, &cover_uri),
     ] {
-        for (method, route, uri) in [
-            ("GET", many, many),
-            ("POST", many, many),
-            ("GET", one, uri),
-            ("PATCH", one, uri),
-            ("DELETE", one, uri),
-        ] {
+        for (method, route, uri) in endpoints(many, one, uri) {
             usual_failures(&app, &broken, method, route, uri).await;
         }
     }
@@ -97,6 +96,8 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
         send(&app, method, &format!("{loan_uri}x"), json!({})).await;
         send(&app, method, &format!("{cover_uri}x"), json!({})).await;
     }
+
+    owned_failures(&app, &broken, &notes, &more).await;
 
     send(&app, "PATCH", &cover_uri, json!({ "thumbnail": "?" })).await;
 
@@ -147,6 +148,52 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
     contract.assert_complete();
 }
 
+fn endpoints<'a>(many: &'a str, one: &'a str, uri: &'a str) -> [(&'a str, &'a str, &'a str); 5] {
+    [
+        ("GET", many, many),
+        ("POST", many, many),
+        ("GET", one, uri),
+        ("PATCH", one, uri),
+        ("DELETE", one, uri),
+    ]
+}
+
+/// How the tables with an owner fail, for two books.
+async fn owned_failures(app: &Router, broken: &Router, notes: &Value, more: &Value) {
+    let review = json!({ "book_id": notes["id"], "text": "Good" });
+    assert_eq!(send(app, "POST", "/reviews", review.clone()).await.0, 201);
+    let second = json!({ "book_id": more["id"], "text": "Better" });
+    let (_, second) = send(app, "POST", "/reviews", second).await;
+    let photo = json!({ "review_id": second["id"], "url": "/1.png" });
+    let (_, created) = send(app, "POST", "/photos", photo.clone()).await;
+
+    let review_uri = format!("/reviews/{}", second["id"]);
+    let photo_uri = format!("/photos/{}", created["id"]);
+    for (many, one, uri) in [
+        ("/reviews", "/reviews/{id}", &review_uri),
+        ("/photos", "/photos/{id}", &photo_uri),
+    ] {
+        for (method, route, uri) in endpoints(many, one, uri) {
+            usual_failures(app, broken, method, route, uri).await;
+        }
+        for method in ["GET", "PATCH", "DELETE"] {
+            send(app, method, &format!("{many}/0"), json!({})).await;
+        }
+    }
+    for (many, uri, row, field, value) in [
+        ("/reviews", &review_uri, &review, "book_id", &notes["id"]),
+        ("/reviews", &review_uri, &review, "book_id", &json!(NOWHERE)),
+        ("/reviews", &review_uri, &review, "text", &json!("\0")),
+        ("/photos", &photo_uri, &photo, "review_id", &json!(0)),
+        ("/photos", &photo_uri, &photo, "url", &json!("\0")),
+    ] {
+        let mut body = row.clone();
+        body[field] = value.clone();
+        send(app, "POST", many, body).await;
+        send(app, "PATCH", uri, json!({ field: value })).await;
+    }
+}
+
 /// How every endpoint fails: without a token, without a database, and so on.
 async fn usual_failures(app: &Router, broken: &Router, method: &str, route: &str, uri: &str) {
     let request = || Request::builder().method(method).uri(uri);
@@ -157,6 +204,7 @@ async fn usual_failures(app: &Router, broken: &Router, method: &str, route: &str
         "name": "Ada", "author_id": 1, "title": "Notes", "price": 10,
         "book_id": NOWHERE, "reader": "Ada", "due": "2030-01-01",
         "side": "back", "image": "AAEC",
+        "text": "Good", "review_id": 1, "url": "/1.png",
     });
     send(broken, method, uri, valid.clone()).await;
 
@@ -168,12 +216,15 @@ async fn usual_failures(app: &Router, broken: &Router, method: &str, route: &str
         answer(app, not_json).await;
         let long = json!({ "name": "x".repeat(3_000_000) });
         send(app, method, uri, long).await;
-        let wrong_type = json!({ "name": 1, "title": 1, "due": 1, "image": 1 });
+        let wrong_type =
+            json!({ "name": 1, "title": 1, "due": 1, "image": 1, "text": 1, "url": 1 });
         send(app, method, uri, wrong_type).await;
         let mut invalid = valid.clone();
         invalid["name"] = json!("");
         invalid["title"] = json!("");
         invalid["note"] = json!("x".repeat(101));
+        invalid["text"] = json!("x".repeat(1_001));
+        invalid["url"] = json!("x".repeat(201));
         send(app, method, uri, invalid).await;
     }
     if route.ends_with('}') {
@@ -341,4 +392,75 @@ async fn a_hidden_column_stays_hidden() {
     assert_eq!(author(&app).await["password_hash"], Value::Null);
     let schemas = &document["components"]["schemas"];
     assert_eq!(schemas["NewBook"]["properties"]["stars"]["maximum"], 5);
+}
+
+#[tokio::test]
+#[ignore = "needs a database, see scripts/check.sh"]
+async fn a_user_only_reaches_their_own_rows() {
+    let app = crate::app(pool().await).into_router();
+    let ada = author(&app).await;
+    let book = json!({ "author_id": ada["id"], "title": "Notes", "price": 1 });
+    let (_, book) = send(&app, "POST", "/books", book).await;
+
+    // The token decides who owns a row, not the body.
+    let new = json!({ "book_id": book["id"], "text": "Good", "user_id": 2 });
+    let (status, mine) = send_as(&app, "demo", "POST", "/reviews", new.clone()).await;
+    assert_eq!((status, &mine["user_id"]), (201, &json!(1)), "{mine}");
+    // The other user can review the same book.
+    let (status, theirs) = send_as(&app, "other", "POST", "/reviews", new).await;
+    assert_eq!((status, &theirs["user_id"]), (201, &json!(2)), "{theirs}");
+    let photo = json!({ "review_id": mine["id"], "url": "/1.png" });
+    let (status, photo) = send_as(&app, "demo", "POST", "/photos", photo).await;
+    assert_eq!(status, 201, "{photo}");
+
+    for (list, row) in [("/reviews", &mine), ("/photos", &photo)] {
+        let uri = format!("{list}/{}", row["id"]);
+        let nowhere = format!("{list}/0");
+        let changes = json!({ "text": "Bad", "url": "/2.png" });
+        for method in ["GET", "PATCH", "DELETE"] {
+            let answer = send_as(&app, "other", method, &uri, changes.clone()).await;
+            assert_eq!(answer.0, 404, "{method} {uri}");
+            // The answer does not tell that the row exists.
+            let missing = send_as(&app, "other", method, &nowhere, changes.clone()).await;
+            assert_eq!(answer.1["code"], missing.1["code"]);
+            assert_eq!(answer.1["detail"], missing.1["detail"]);
+        }
+        let same = send_as(&app, "demo", "GET", &uri, json!({})).await;
+        assert_eq!(same, (200, row.clone()));
+
+        // The list starts right before the row, and a filter does not open it.
+        let after = row["id"].as_i64().unwrap() - 1;
+        for (token, user) in [("demo", 1), ("other", 2)] {
+            for filter in ["", "&user_id=1"] {
+                let uri = format!("{list}?limit=100&after={after}{filter}");
+                let (status, rows) = send_as(&app, token, "GET", &uri, json!({})).await;
+                assert_eq!(status, 200, "{rows}");
+                let rows = rows.as_array().unwrap();
+                assert!(rows.iter().all(|other| other["user_id"] == user));
+                assert_eq!(rows.contains(row), token == "demo");
+            }
+        }
+    }
+
+    // No row can be given away, or refer to a row of another user.
+    let uri = format!("/reviews/{}", mine["id"]);
+    let (_, changed) = send(&app, "PATCH", &uri, json!({ "user_id": 2, "text": "Ok" })).await;
+    assert_eq!(
+        (&changed["user_id"], &changed["text"]),
+        (&json!(1), &json!("Ok"))
+    );
+    let photo_uri = format!("/photos/{}", photo["id"]);
+    for (method, uri) in [("POST", "/photos"), ("PATCH", &photo_uri)] {
+        let body = json!({ "review_id": theirs["id"], "url": "/1.png" });
+        let refused = send(&app, method, uri, body).await;
+        let body = json!({ "review_id": 0, "url": "/1.png" });
+        let missing = send(&app, method, uri, body).await;
+        assert_eq!(
+            (refused.0, &refused.1["code"]),
+            (422, &json!("user_id_review_id_unknown"))
+        );
+        assert_eq!(refused.1["detail"], missing.1["detail"]);
+    }
+
+    assert_eq!(send(&app, "DELETE", &uri, json!({})).await.0, 204);
 }

@@ -36,6 +36,25 @@ CREATE TABLE loans (
 CREATE INDEX ON loans (reader);
 CREATE INDEX ON loans (due);
 
+-- `--owner`: a user only reaches the rows with their own `user_id`.
+CREATE TABLE reviews (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id bigint NOT NULL,
+    book_id uuid NOT NULL REFERENCES books ON DELETE CASCADE,
+    text varchar(1000) NOT NULL,
+    UNIQUE (user_id, book_id),
+    UNIQUE (user_id, id)
+);
+CREATE TABLE photos (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id bigint NOT NULL,
+    review_id bigint NOT NULL,
+    url varchar(200) NOT NULL,
+    -- With the `user_id`, a photo cannot refer to the review of another user.
+    FOREIGN KEY (user_id, review_id) REFERENCES reviews (user_id, id) ON DELETE CASCADE
+);
+CREATE INDEX ON photos (user_id, id);
+
 -- No primary key: the unique index finds a row.
 CREATE TABLE covers (
     book_id uuid NOT NULL REFERENCES books ON DELETE CASCADE,
