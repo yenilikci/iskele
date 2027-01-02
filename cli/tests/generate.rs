@@ -39,7 +39,10 @@ fn the_example_is_what_the_program_writes() {
     let (folder, output) = generate("example", command).unwrap();
     assert!(output.status.success(), "{}", error(&output));
 
-    for file in ["mod.rs", "authors.rs", "books.rs", "covers.rs", "loans.rs"] {
+    for name in [
+        "mod", "authors", "books", "covers", "loans", "photos", "reviews",
+    ] {
+        let file = &format!("{name}.rs");
         let written = fs::read_to_string(folder.join("src/api").join(file)).unwrap();
         let committed = fs::read_to_string(example.join(file)).unwrap();
         assert_eq!(written, committed, "run the command in mod.rs again");
@@ -168,6 +171,72 @@ fn the_document_does_not_name_a_hidden_column() {
         let code = format!("code = \"{code}\"");
         assert_eq!(people.matches(&code).count(), 2, "{code}");
     }
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn every_table_has_an_owner_or_is_shared() {
+    psql(
+        "DROP SCHEMA IF EXISTS owned CASCADE;
+        CREATE SCHEMA owned;
+        CREATE TABLE owned.books (
+            id int PRIMARY KEY,
+            \"User\" uuid NOT NULL,
+            isbn text NOT NULL UNIQUE,
+            seen date
+        );
+        CREATE TABLE owned.loans (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id uuid NOT NULL UNIQUE,
+            \"Book\" int REFERENCES owned.books ON DELETE CASCADE
+        );",
+    )
+    .unwrap();
+    let books = "--table owned.books --guard crate::Me --owner owned.books.User";
+    let both = &format!("{books} --table owned.loans");
+    let (folder, output) = generate("owned", "--table owned.books --shared owned.loans").unwrap();
+    assert!(error(&output).contains("--table owned.loans"));
+    let fails = |args: &str| error(&run(&folder, args).unwrap());
+
+    // A table cannot be forgotten, and neither can the guard.
+    assert!(fails(both).contains("--shared owned.loans"));
+    assert!(fails("--table owned.books --owner owned.books.User").contains("--guard"));
+    for (args, expected) in [
+        ("--shared owned.books", "only have one"),
+        ("--owner owned.books.isbn", "only have one"),
+        ("--owner owned.books.nobody", "owned.books.nobody"),
+        ("--hide owned.books.User", "cannot be hidden"),
+    ] {
+        let message = fails(&format!("{books} {args}"));
+        assert!(message.contains(expected), "{message}");
+    }
+    let wrong_type = "--table owned.books --guard crate::Me --owner owned.books.seen";
+    assert!(fails(wrong_type).contains("cannot say who owns"));
+
+    // A loan could refer to the book of another user.
+    assert!(fails(&format!("{both} --shared owned.loans")).contains("is shared"));
+    let owned = format!("{both} --owner owned.loans.user_id");
+    let message = fails(&owned);
+    assert!(!folder.join("src").exists());
+    let (_, fix) = message.split_once(":\n").unwrap();
+    psql(fix).unwrap();
+    let output = run(&folder, &owned).unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+    let rule = psql(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+        WHERE conrelid = 'owned.loans'::regclass AND contype = 'f'",
+    )
+    .unwrap();
+    assert!(rule.ends_with("(\"User\", id) ON DELETE CASCADE"), "{rule}");
+
+    // Two users cannot have the same ISBN, and the error tells.
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(printed.contains("books_isbn_key") && printed.contains("books_pkey"));
+    assert!(!printed.contains("loans_"), "{printed}");
+    let read = |file| fs::read_to_string(folder.join("src/api").join(file)).unwrap();
+    assert!(read("books.rs").contains("super::Owner::<uuid::Uuid>::owner(&user)"));
+    // A user can only have one loan, which is an error although no client sends the owner.
+    assert!(read("loans.rs").contains("user_id_taken"));
 }
 
 #[test]

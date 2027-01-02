@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## iskele-cli, unreleased
+
+### Added
+
+- `--owner reviews.user_id`: a user only reaches their own rows, and the row of somebody else is a 404. Your guard implements the trait `Owner` in `mod.rs`. Every other table then needs an `--owner` or a `--shared`, and a foreign key to a table with an owner has to contain the owner.
+
+### Fixed
+
+- The document no longer has an error for a unique index that contains the whole key and more, such as `UNIQUE (author_id, id)`, if a client cannot set the key. It could not happen.
+
 ## [0.2.2] - 2027-01-02
 
 ### Fixed

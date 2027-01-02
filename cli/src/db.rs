@@ -25,6 +25,15 @@ pub(crate) struct Table {
     pub(crate) hidden: Vec<String>,
     /// One of them that a new row cannot do without.
     pub(crate) hidden_required: Option<String>,
+    /// The column that says which user a row belongs to.
+    pub(crate) owner: Option<String>,
+}
+
+impl Table {
+    pub(crate) fn owner(&self) -> Option<&Column> {
+        let name = self.owner.as_ref()?;
+        self.columns.iter().find(|column| column.name == *name)
+    }
 }
 
 #[derive(Debug)]
@@ -111,10 +120,24 @@ pub(crate) enum Rule {
     Unique,
     /// A unique index on expressions or on a part of the rows, or an `EXCLUDE`.
     Conflict,
-    /// The table that the row refers to.
-    ForeignKey(String),
+    /// The row that the row refers to.
+    ForeignKey(Reference),
     /// The SQL of the rule.
     Check(String),
+}
+
+#[derive(Debug)]
+pub(crate) struct Reference {
+    /// The name of the table.
+    pub(crate) table: String,
+    /// The same as SQL needs it, with the schema.
+    pub(crate) sql: String,
+    /// Its columns, in the order of those of the constraint.
+    pub(crate) columns: Vec<String>,
+    /// The name of the constraint as SQL needs it.
+    pub(crate) constraint: String,
+    /// The constraint as SQL, from `FOREIGN KEY` on.
+    pub(crate) definition: String,
 }
 
 /// The names of all tables, with the schema if it is not `public`. Not those with
@@ -240,6 +263,7 @@ pub(crate) async fn table(
         update_blocked,
         hidden,
         hidden_required,
+        owner: None,
     })
 }
 
@@ -456,9 +480,20 @@ async fn other_constraints(
     oid: i64,
     columns: &mut [Column],
 ) -> Result<Vec<Constraint>, sqlx::Error> {
-    type Row = (String, String, Vec<String>, Option<String>, Option<String>);
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        name: String,
+        contype: String,
+        used: Vec<String>,
+        referred: Option<String>,
+        referred_sql: Option<String>,
+        referred_columns: Vec<String>,
+        name_sql: String,
+        definition: String,
+        check_sql: Option<String>,
+    }
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT c.conname::text, c.contype::text,
+        "SELECT c.conname::text AS name, c.contype::text AS contype,
             ARRAY(
                 SELECT a.attname::text
                 FROM unnest(c.conkey) WITH ORDINALITY AS k(number, position)
@@ -472,9 +507,20 @@ async fn other_constraints(
                 WHERE c.contype = 'x' AND d.classid = 'pg_class'::regclass
                     AND d.objid = c.conindid AND d.refclassid = 'pg_class'::regclass
                     AND d.refobjid = c.conrelid AND a.attnum > 0
-            ),
-            r.relname::text, pg_get_expr(c.conbin, c.conrelid)
-        FROM pg_constraint c LEFT JOIN pg_class r ON r.oid = c.confrelid
+            ) AS used,
+            r.relname::text AS referred,
+            quote_ident(n.nspname) || '.' || quote_ident(r.relname) AS referred_sql,
+            ARRAY(
+                SELECT a.attname::text
+                FROM unnest(c.confkey) WITH ORDINALITY AS k(number, position)
+                JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.number
+                ORDER BY k.position
+            ) AS referred_columns,
+            quote_ident(c.conname) AS name_sql, pg_get_constraintdef(c.oid) AS definition,
+            pg_get_expr(c.conbin, c.conrelid) AS check_sql
+        FROM pg_constraint c
+        LEFT JOIN pg_class r ON r.oid = c.confrelid
+        LEFT JOIN pg_namespace n ON n.oid = r.relnamespace
         WHERE c.conrelid = $1::int8::oid AND c.contype IN ('f', 'c', 'x')
             -- PostgreSQL 18 has constraints that it does not enforce.
             AND to_jsonb(c) ->> 'conenforced' IS DISTINCT FROM 'false'
@@ -485,9 +531,15 @@ async fn other_constraints(
     .await?;
 
     let mut constraints = Vec::new();
-    for (name, contype, used, referred, check) in rows {
-        let rule = match (contype.as_str(), referred, check) {
-            ("f", Some(table), _) => Rule::ForeignKey(table),
+    for row in rows {
+        let rule = match (row.contype.as_str(), row.referred, row.check_sql) {
+            ("f", Some(table), _) => Rule::ForeignKey(Reference {
+                table,
+                sql: row.referred_sql.unwrap_or_default(),
+                columns: row.referred_columns,
+                constraint: row.name_sql,
+                definition: row.definition,
+            }),
             ("c", _, Some(sql)) => {
                 if limit_columns(&sql, columns) {
                     continue;
@@ -497,8 +549,8 @@ async fn other_constraints(
             _ => Rule::Conflict,
         };
         constraints.push(Constraint {
-            name,
-            columns: used,
+            name: row.name,
+            columns: row.used,
             rule,
         });
     }
