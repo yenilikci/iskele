@@ -27,12 +27,32 @@ pub(crate) struct Table {
     pub(crate) hidden_required: Option<String>,
     /// The column that says which user a row belongs to.
     pub(crate) owner: Option<String>,
+    /// The columns that PostgreSQL computes, also the hidden ones, and those
+    /// that each comes from.
+    pub(crate) computed: Vec<(String, Vec<String>)>,
+    /// The tables that inherit from this one, as SQL needs their names. A query
+    /// of this table finds their rows, too.
+    pub(crate) heirs: Vec<String>,
+    /// Whether the API leaves `DELETE` out, because it would reach the rows of
+    /// other users.
+    pub(crate) no_delete: bool,
+    /// The columns that `PATCH` leaves out for the same reason.
+    pub(crate) fixed: Vec<String>,
 }
 
 impl Table {
     pub(crate) fn owner(&self) -> Option<&Column> {
         let name = self.owner.as_ref()?;
         self.columns.iter().find(|column| column.name == *name)
+    }
+
+    /// The column, and if PostgreSQL computes it, those that it comes from.
+    pub(crate) fn sources<'a>(&'a self, column: &'a str) -> impl Iterator<Item = &'a str> {
+        let computed = self.computed.iter().filter(move |(name, _)| name == column);
+        computed
+            .flat_map(|(_, sources)| sources)
+            .map(String::as_str)
+            .chain([column])
     }
 }
 
@@ -117,27 +137,100 @@ pub(crate) struct Constraint {
 #[derive(Debug)]
 pub(crate) enum Rule {
     /// No two rows have the same values.
-    Unique,
+    Unique {
+        /// Whether a foreign key cannot refer to the columns, because PostgreSQL
+        /// can check the rule later.
+        deferrable: bool,
+    },
     /// A unique index on expressions or on a part of the rows, or an `EXCLUDE`.
-    Conflict,
-    /// The row that the row refers to.
-    ForeignKey(Reference),
+    /// Only rows with the same values in these columns can conflict.
+    Conflict(Vec<String>),
+    /// The table that the row refers to.
+    ForeignKey(String),
     /// The SQL of the rule.
     Check(String),
 }
 
-#[derive(Debug)]
-pub(crate) struct Reference {
-    /// The name of the table.
+/// A foreign key between any two tables of the database. The names of the tables
+/// and of the constraint are as SQL needs them.
+#[derive(Debug, sqlx::FromRow)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each one is a fact of its own about the constraint"
+)]
+pub(crate) struct ForeignKey {
+    pub(crate) name: String,
     pub(crate) table: String,
-    /// The same as SQL needs it, with the schema.
-    pub(crate) sql: String,
-    /// Its columns, in the order of those of the constraint.
     pub(crate) columns: Vec<String>,
-    /// The name of the constraint as SQL needs it.
-    pub(crate) constraint: String,
-    /// The constraint as SQL, from `FOREIGN KEY` on.
-    pub(crate) definition: String,
+    pub(crate) columns_sql: Vec<String>,
+    pub(crate) referred: String,
+    /// In the order of `columns`.
+    pub(crate) referred_columns: Vec<String>,
+    pub(crate) referred_columns_sql: Vec<String>,
+    /// As in `pg_constraint`: `a` is no action, `r` is `RESTRICT`, `c` is
+    /// `CASCADE`, `n` is `SET NULL` and `d` is `SET DEFAULT`.
+    pub(crate) on_delete: String,
+    pub(crate) on_update: String,
+    /// What `SET NULL` and `SET DEFAULT` set if the other row is deleted.
+    pub(crate) set_columns: Vec<String>,
+    /// Since PostgreSQL 18, a constraint can be there only to be read.
+    pub(crate) enforced: bool,
+    /// Whether it is about a time, which needs PostgreSQL 18, too.
+    pub(crate) period: bool,
+    pub(crate) match_full: bool,
+    pub(crate) deferrable: bool,
+    pub(crate) deferred: bool,
+    pub(crate) validated: bool,
+}
+
+/// All foreign keys, because deleting a row can reach a published table through
+/// others that are not.
+pub(crate) async fn foreign_keys(db: &mut PgConnection) -> Result<Vec<ForeignKey>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT quote_ident(c.conname) AS name,
+            quote_ident(tn.nspname) || '.' || quote_ident(t.relname) AS table,
+            own.names AS columns, own.sql AS columns_sql,
+            quote_ident(rn.nspname) || '.' || quote_ident(r.relname) AS referred,
+            other.names AS referred_columns, other.sql AS referred_columns_sql,
+            c.confdeltype::text AS on_delete, c.confupdtype::text AS on_update,
+            -- The older versions do not have these columns of the catalog.
+            CASE WHEN jsonb_typeof(to_jsonb(c) -> 'confdelsetcols') = 'array' THEN ARRAY(
+                SELECT a.attname::text
+                FROM jsonb_array_elements_text(to_jsonb(c) -> 'confdelsetcols') AS s(number)
+                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = s.number::int2
+            ) ELSE own.names END AS set_columns,
+            to_jsonb(c) ->> 'conenforced' IS DISTINCT FROM 'false' AS enforced,
+            to_jsonb(c) ->> 'conperiod' IS NOT DISTINCT FROM 'true' AS period,
+            c.confmatchtype = 'f' AS match_full,
+            c.condeferrable AS deferrable, c.condeferred AS deferred,
+            c.convalidated AS validated
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace tn ON tn.oid = t.relnamespace
+        JOIN pg_class r ON r.oid = c.confrelid JOIN pg_namespace rn ON rn.oid = r.relnamespace
+        CROSS JOIN LATERAL (
+            SELECT array_agg(a.attname::text ORDER BY k.position) AS names,
+                array_agg(quote_ident(a.attname) ORDER BY k.position) AS sql
+            FROM unnest(c.conkey) WITH ORDINALITY AS k(number, position)
+            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.number
+        ) own
+        CROSS JOIN LATERAL (
+            SELECT array_agg(a.attname::text ORDER BY k.position) AS names,
+                array_agg(quote_ident(a.attname) ORDER BY k.position) AS sql
+            FROM unnest(c.confkey) WITH ORDINALITY AS k(number, position)
+            JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.number
+        ) other
+        WHERE c.contype = 'f'
+        ORDER BY 2, 1",
+    )
+    .fetch_all(db)
+    .await
+}
+
+/// Whether `ON DELETE SET NULL` can name the columns that it sets.
+pub(crate) async fn can_set_some(db: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT current_setting('server_version_num')::int >= 150000")
+        .fetch_one(db)
+        .await
 }
 
 /// The names of all tables, with the schema if it is not `public`. Not those with
@@ -189,8 +282,13 @@ pub(crate) async fn table(
         return Err(Error::NoTable(format!("{schema}.{name}")));
     };
 
-    let (hidden, shown): (Vec<_>, Vec<_>) = raw_columns(db, oid)
-        .await?
+    let raw_columns = raw_columns(db, oid).await?;
+    let computed = raw_columns
+        .iter()
+        .filter(|column| !column.sources.is_empty())
+        .map(|column| (column.name.clone(), column.sources.clone()))
+        .collect();
+    let (hidden, shown): (Vec<_>, Vec<_>) = raw_columns
         .into_iter()
         .partition(|column| hide.contains(&format!("{full_name}.{}", column.name)));
     let hidden_required = hidden
@@ -224,7 +322,30 @@ pub(crate) async fn table(
         }
     }
 
-    let (delete_blocked, update_blocked): (bool, Vec<String>) = sqlx::query_as(
+    let (delete_blocked, update_blocked) = blocked(db, oid).await?;
+    Ok(Table {
+        name: name.to_owned(),
+        sql,
+        comment,
+        key,
+        columns,
+        constraints,
+        delete_blocked,
+        update_blocked,
+        hidden,
+        hidden_required,
+        owner: None,
+        computed,
+        heirs: heirs(db, oid).await?,
+        no_delete: false,
+        fixed: Vec::new(),
+    })
+}
+
+/// Whether other rows can stop a delete, and the columns that they refer to in
+/// a way that can stop a change.
+async fn blocked(db: &mut PgConnection, oid: i64) -> Result<(bool, Vec<String>), sqlx::Error> {
+    sqlx::query_as(
         "WITH RECURSIVE enforced AS (
             -- Before PostgreSQL 18 there is no such column, and every constraint is enforced.
             SELECT * FROM pg_constraint c
@@ -250,21 +371,25 @@ pub(crate) async fn table(
     )
     .bind(oid)
     .fetch_one(db)
-    .await?;
+    .await
+}
 
-    Ok(Table {
-        name: name.to_owned(),
-        sql,
-        comment,
-        key,
-        columns,
-        constraints,
-        delete_blocked,
-        update_blocked,
-        hidden,
-        hidden_required,
-        owner: None,
-    })
+/// The tables that inherit from this one, also through others.
+async fn heirs(db: &mut PgConnection, oid: i64) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE heirs(oid) AS (
+            SELECT inhrelid FROM pg_inherits WHERE inhparent = $1::int8::oid
+            UNION
+            SELECT i.inhrelid FROM pg_inherits i JOIN heirs h ON i.inhparent = h.oid
+        )
+        SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+        FROM heirs h
+        JOIN pg_class c ON c.oid = h.oid JOIN pg_namespace n ON n.oid = c.relnamespace
+        ORDER BY 1",
+    )
+    .bind(oid)
+    .fetch_all(db)
+    .await
 }
 
 #[derive(sqlx::FromRow)]
@@ -280,6 +405,8 @@ struct RawColumn {
     not_null: bool,
     /// Set if the column is an identity or a generated column.
     generated: bool,
+    /// The columns that it is computed from.
+    sources: Vec<String>,
     default_sql: Option<String>,
     max_length: Option<i32>,
     comment: Option<String>,
@@ -295,6 +422,18 @@ async fn raw_columns(db: &mut PgConnection, oid: i64) -> Result<Vec<RawColumn>, 
             ) AS labels,
             a.attnotnull AS not_null,
             a.attidentity <> '' OR a.attgenerated <> '' AS generated,
+            ARRAY(
+                SELECT DISTINCT s.attname::text
+                FROM pg_depend p
+                JOIN pg_attribute s ON s.attrelid = p.refobjid AND s.attnum = p.refobjsubid
+                WHERE a.attgenerated <> '' AND p.refclassid = 'pg_class'::regclass
+                    AND p.refobjid = a.attrelid AND p.refobjsubid > 0
+                    AND p.refobjsubid <> a.attnum
+                    -- Since PostgreSQL 15 the expression depends on them, before it the column.
+                    AND (p.classid = 'pg_attrdef'::regclass AND p.objid = d.oid
+                        OR p.classid = 'pg_class'::regclass AND p.objid = a.attrelid
+                            AND p.objsubid = a.attnum)
+            ) AS sources,
             pg_get_expr(d.adbin, d.adrelid) AS default_sql,
             CASE WHEN t.typname IN ('varchar', 'bpchar') AND a.atttypmod > 4
                 THEN a.atttypmod - 4 END AS max_length,
@@ -395,7 +534,7 @@ fn key(indexes: &[(Constraint, bool)], columns: &[Column]) -> Option<Vec<String>
         indexes
             .iter()
             .filter(|(index, _)| {
-                matches!(index.rule, Rule::Unique) && index.columns.iter().all(fits)
+                matches!(index.rule, Rule::Unique { .. }) && index.columns.iter().all(fits)
             })
             .min_by_key(|(index, _)| index.columns.len())
     })?;
@@ -407,9 +546,9 @@ async fn unique_indexes(
     db: &mut PgConnection,
     oid: i64,
 ) -> Result<Vec<(Constraint, bool)>, sqlx::Error> {
-    type Row = (String, bool, bool, Vec<String>, Vec<String>);
+    type Row = (String, bool, bool, bool, Vec<String>, Vec<String>);
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT c.relname::text, i.indisprimary,
+        "SELECT c.relname::text, i.indisprimary, NOT i.indimmediate,
             i.indexprs IS NULL AND i.indpred IS NULL,
             ARRAY(
                 SELECT a.attname::text
@@ -436,11 +575,14 @@ async fn unique_indexes(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(name, primary, simple, mut columns, used)| {
-            let rule = if simple { Rule::Unique } else { Rule::Conflict };
-            if !simple {
+        .map(|(name, primary, deferrable, simple, mut columns, used)| {
+            let rule = if simple {
+                Rule::Unique { deferrable }
+            } else {
+                let same = columns.clone();
                 columns.extend(used);
-            }
+                Rule::Conflict(same)
+            };
             let index = Constraint {
                 name,
                 columns,
@@ -480,20 +622,16 @@ async fn other_constraints(
     oid: i64,
     columns: &mut [Column],
 ) -> Result<Vec<Constraint>, sqlx::Error> {
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        name: String,
-        contype: String,
-        used: Vec<String>,
-        referred: Option<String>,
-        referred_sql: Option<String>,
-        referred_columns: Vec<String>,
-        name_sql: String,
-        definition: String,
-        check_sql: Option<String>,
-    }
+    type Row = (
+        String,
+        String,
+        Vec<String>,
+        Vec<String>,
+        Option<String>,
+        Option<String>,
+    );
     let rows: Vec<Row> = sqlx::query_as(
-        "SELECT c.conname::text AS name, c.contype::text AS contype,
+        "SELECT c.conname::text, c.contype::text,
             ARRAY(
                 SELECT a.attname::text
                 FROM unnest(c.conkey) WITH ORDINALITY AS k(number, position)
@@ -507,20 +645,16 @@ async fn other_constraints(
                 WHERE c.contype = 'x' AND d.classid = 'pg_class'::regclass
                     AND d.objid = c.conindid AND d.refclassid = 'pg_class'::regclass
                     AND d.refobjid = c.conrelid AND a.attnum > 0
-            ) AS used,
-            r.relname::text AS referred,
-            quote_ident(n.nspname) || '.' || quote_ident(r.relname) AS referred_sql,
+            ),
             ARRAY(
                 SELECT a.attname::text
-                FROM unnest(c.confkey) WITH ORDINALITY AS k(number, position)
-                JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.number
-                ORDER BY k.position
-            ) AS referred_columns,
-            quote_ident(c.conname) AS name_sql, pg_get_constraintdef(c.oid) AS definition,
-            pg_get_expr(c.conbin, c.conrelid) AS check_sql
-        FROM pg_constraint c
-        LEFT JOIN pg_class r ON r.oid = c.confrelid
-        LEFT JOIN pg_namespace n ON n.oid = r.relnamespace
+                FROM unnest(c.conkey, c.conexclop) AS k(number, operator)
+                JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.number
+                JOIN pg_operator o ON o.oid = k.operator
+                WHERE o.oprname = '='
+            ),
+            r.relname::text, pg_get_expr(c.conbin, c.conrelid)
+        FROM pg_constraint c LEFT JOIN pg_class r ON r.oid = c.confrelid
         WHERE c.conrelid = $1::int8::oid AND c.contype IN ('f', 'c', 'x')
             -- PostgreSQL 18 has constraints that it does not enforce.
             AND to_jsonb(c) ->> 'conenforced' IS DISTINCT FROM 'false'
@@ -531,26 +665,20 @@ async fn other_constraints(
     .await?;
 
     let mut constraints = Vec::new();
-    for row in rows {
-        let rule = match (row.contype.as_str(), row.referred, row.check_sql) {
-            ("f", Some(table), _) => Rule::ForeignKey(Reference {
-                table,
-                sql: row.referred_sql.unwrap_or_default(),
-                columns: row.referred_columns,
-                constraint: row.name_sql,
-                definition: row.definition,
-            }),
+    for (name, contype, used, same, referred, check) in rows {
+        let rule = match (contype.as_str(), referred, check) {
+            ("f", Some(table), _) => Rule::ForeignKey(table),
             ("c", _, Some(sql)) => {
                 if limit_columns(&sql, columns) {
                     continue;
                 }
                 Rule::Check(sql)
             }
-            _ => Rule::Conflict,
+            _ => Rule::Conflict(same),
         };
         constraints.push(Constraint {
-            name: row.name,
-            columns: row.used,
+            name,
+            columns: used,
             rule,
         });
     }
@@ -564,7 +692,9 @@ fn limit_columns(sql: &str, columns: &mut [Column]) -> bool {
     };
     let fits = limits.iter().all(|limit| {
         columns.iter().any(|column| {
+            // Nobody sends a value for a column that only the database sets.
             column.name == limit.column
+                && !column.read_only
                 && match column.kind {
                     // PostgreSQL does not count the spaces at the end of a `char(n)`.
                     Kind::Text => limit.of_length && column.cast.as_deref() != Some("bpchar"),

@@ -71,7 +71,7 @@ struct Generate {
     #[arg(long, value_name = "TABLE.COLUMN", requires = "guard")]
     owner: Vec<String>,
 
-    /// A table without an owner: every user can read and change all its rows.
+    /// A table without an owner: every user can read, change and delete all its rows.
     #[arg(long, value_name = "TABLE")]
     shared: Vec<String>,
 
@@ -123,13 +123,11 @@ enum Error {
         "{0} cannot say who owns a row; it has to be an integer, a text or a UUID, and not one that the database sets"
     )]
     OwnerType(String),
-    #[error(
-        "{table} ({columns}) can refer to a row of another user; make the owner a part of the foreign key:\n{fix}"
-    )]
+    #[error("{table} ({columns}) can refer to a row of another user; {advice}")]
     OtherOwner {
         table: String,
         columns: String,
-        fix: String,
+        advice: String,
     },
     #[error(
         "{table} is shared, but ({columns}) refers to {referred}, which has an owner; hide the column, or give both tables an owner or neither"
@@ -139,6 +137,10 @@ enum Error {
         columns: String,
         referred: String,
     },
+    #[error(
+        "{table} also has the rows of {heir}, which inherits from it, so users would reach those of each other; leave out one of the two"
+    )]
+    OwnedHeir { table: String, heir: String },
     #[error("{} exists, and iskele did not write it", .0.display())]
     Foreign(PathBuf),
     #[error("two tables would both be written to {}", .0.display())]
@@ -206,7 +208,15 @@ async fn generate(args: Generate) -> Result<(), Error> {
     }
 
     let names: Vec<_> = names.into_iter().collect();
-    owner::assign(&mut tables, &names, &args.owner, &args.shared)?;
+    let keys = db::foreign_keys(&mut db).await?;
+    let can_set_some = db::can_set_some(&mut db).await?;
+    let (owner, shared) = (&args.owner, &args.shared);
+    let messages = owner::assign(&mut tables, &names, owner, shared, &keys, can_set_some)?;
+    for (table, name) in tables.iter().zip(&names) {
+        if table.hidden_required.is_none() && code::inputs(table).next().is_none() {
+            println!("note: no POST for {name}, because a client cannot set any of its columns");
+        }
+    }
 
     code::separate_names(&mut tables);
     let mut files: Vec<(PathBuf, String)> = Vec::new();
@@ -234,13 +244,8 @@ async fn generate(args: Generate) -> Result<(), Error> {
         println!("wrote {}", path.display());
     }
     println!("\nThe code needs these crates:\n{}", crates(&tables));
-    for table in &tables {
-        for rule in owner::shared_rules(table) {
-            println!(
-                "\nwarning: the rule {} of {} is the same for all users, so its error tells that another user has a value",
-                rule.name, table.sql
-            );
-        }
+    for message in messages {
+        println!("\n{message}");
     }
     if options.guard.is_none() {
         println!(

@@ -131,6 +131,8 @@ async fn the_document_lists_exactly_the_errors_that_happen() {
         send(&app, "PATCH", &bob_uri, body).await;
     }
     send(&app, "DELETE", &author_uri, json!({})).await;
+    // It has a review.
+    send(&app, "DELETE", &book_uri, json!({})).await;
 
     for (field, value) in [
         ("title", json!("More notes")),

@@ -195,7 +195,7 @@ async fn delete_book(
     _: crate::auth::Token,
     State(pool): State<PgPool>,
     Path(id): Path<uuid::Uuid>,
-) -> Result<NoContent, GetBookError> {
+) -> Result<NoContent, DeleteBookError> {
     sqlx::query("DELETE FROM public.books WHERE id = $1 RETURNING 1")
         .bind(id)
         .fetch_one(&pool)
@@ -321,6 +321,38 @@ impl From<sqlx::Error> for UpdateBookError {
                 Some("books_author_id_fkey") => Some(Self::AuthorIdUnknown),
                 Some("books_price_check") => Some(Self::BooksPriceCheck),
                 Some("sale_below_price") => Some(Self::SaleBelowPrice),
+                _ => None,
+            },
+            _ => None,
+        };
+        known.unwrap_or(Self::Database(error))
+    }
+}
+
+#[derive(Debug, thiserror::Error, Problem)]
+pub(crate) enum DeleteBookError {
+    /// No book has this `id`.
+    #[error("no book has this id")]
+    #[problem(status = 404, code = "book_not_found")]
+    BookNotFound,
+    /// Other rows refer to it.
+    #[error("other rows refer to this book")]
+    #[problem(status = 409, code = "in_use")]
+    InUse,
+    /// The database failed. The log says why.
+    #[error("the database failed")]
+    #[problem(status = 500, code = "database")]
+    Database(#[source] sqlx::Error),
+}
+
+impl From<sqlx::Error> for DeleteBookError {
+    fn from(error: sqlx::Error) -> Self {
+        let known = match &error {
+            sqlx::Error::RowNotFound => Some(Self::BookNotFound),
+            sqlx::Error::Database(cause) => match cause.constraint() {
+                _ if matches!(cause.code().as_deref(), Some("23503" | "23001")) => {
+                    Some(Self::InUse)
+                }
                 _ => None,
             },
             _ => None,
