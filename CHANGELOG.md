@@ -4,7 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
-## iskele-cli, unreleased
+## iskele-cli 0.5.0 - 2027-01-02
+
+Run `iskele generate` again to get the fixes. The code for tables without `--owner` only changes by them.
 
 ### Added
 
