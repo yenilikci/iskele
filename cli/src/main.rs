@@ -5,6 +5,7 @@ mod code;
 mod db;
 mod name;
 mod owner;
+mod reach;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -138,9 +139,9 @@ enum Error {
         referred: String,
     },
     #[error(
-        "{table} also has the rows of {heir}, which inherits from it, so users would reach those of each other; leave out one of the two"
+        "{table} and {other} have rows in common, because a table inherits from another, but not the same owner; leave out one of the two"
     )]
-    OwnedHeir { table: String, heir: String },
+    CommonRows { table: String, other: String },
     #[error("{} exists, and iskele did not write it", .0.display())]
     Foreign(PathBuf),
     #[error("two tables would both be written to {}", .0.display())]
@@ -182,12 +183,13 @@ async fn generate(args: Generate) -> Result<(), Error> {
         command: command(&args),
         guard: args.guard.clone(),
     };
+    let links = db::links(&mut db).await?;
     let mut tables = Vec::new();
     let mut unused: BTreeSet<&String> = args.hide.iter().chain(&args.show).collect();
     unused.extend(&args.owner);
     let names: BTreeSet<&String> = args.tables.iter().collect();
     for &name in &names {
-        let table = db::table(&mut db, name, &args.hide).await?;
+        let table = db::table(&mut db, name, &args.hide, &links).await?;
         for column in &table.columns {
             let column = format!("{name}.{}", column.name);
             unused.remove(&column);
@@ -208,10 +210,13 @@ async fn generate(args: Generate) -> Result<(), Error> {
     }
 
     let names: Vec<_> = names.into_iter().collect();
-    let keys = db::foreign_keys(&mut db).await?;
     let can_set_some = db::can_set_some(&mut db).await?;
     let (owner, shared) = (&args.owner, &args.shared);
-    let messages = owner::assign(&mut tables, &names, owner, shared, &keys, can_set_some)?;
+    let mut messages = owner::assign(&mut tables, &names, owner, shared, &links, can_set_some)?;
+    let reached = reach::follow(&mut tables, &links);
+    if !(owner.is_empty() && shared.is_empty()) {
+        messages.extend(reached);
+    }
     for (table, name) in tables.iter().zip(&names) {
         if table.hidden_required.is_none() && code::inputs(table).next().is_none() {
             println!("note: no POST for {name}, because a client cannot set any of its columns");

@@ -1,8 +1,10 @@
 //! Makes sure that the rows of one user stay apart from those of another.
 
+use std::collections::HashSet;
+
 use crate::Error;
 use crate::code;
-use crate::db::{Column, ForeignKey, Kind, Rule, Table};
+use crate::db::{Column, Constraint, ForeignKey, Kind, Links, Rule, Table};
 
 /// Gives the tables their owners, and returns what the user has to know about
 /// them. `names` has the table names as the user wrote them. `can_set_some` is
@@ -12,7 +14,7 @@ pub(crate) fn assign(
     names: &[&String],
     owners: &[String],
     shared: &[String],
-    keys: &[ForeignKey],
+    links: &Links,
     can_set_some: bool,
 ) -> Result<Vec<String>, Error> {
     if let Some(name) = shared.iter().find(|name| !names.contains(name)) {
@@ -44,25 +46,34 @@ pub(crate) fn assign(
 
     let mut messages = Vec::new();
     for table in &*tables {
-        if let Some(heir) = find_all(tables, &table.heirs).find(|heir| {
-            // The same owner column is in both, so the condition is right for both.
-            heir.owner.is_some() && heir.owner != table.owner
+        if let Some(other) = tables.iter().find(|other| {
+            let mut common = table.heirs.iter();
+            other.owner != table.owner
+                && common.any(|heir| *heir == other.sql || other.heirs.contains(heir))
         }) {
-            return Err(Error::OwnedHeir {
+            return Err(Error::CommonRows {
                 table: table.sql.clone(),
-                heir: heir.sql.clone(),
+                other: other.sql.clone(),
             });
         }
-        for key in keys.iter().filter(|key| key.table == table.sql) {
-            messages.extend(reference(table, tables, key, can_set_some)?);
+        // The rows of the heirs are in this table, too, but they have keys and rules of their own.
+        let own = |key: &&ForeignKey| key.table == table.sql || table.heirs.contains(&key.table);
+        for key in links.keys.iter().filter(own) {
+            messages.extend(reference(table, tables, key, links, can_set_some)?);
         }
-        messages.extend(shared_rules(table));
+        messages.extend(shared_rules(table, table, links));
+        for heir in &table.heirs {
+            match find(tables, heir) {
+                Some(heir) => messages.extend(shared_rules(table, heir, links)),
+                None => messages.push(format!(
+                    "warning: {} also has the rows of {heir}, without a `--table`, so nobody has checked its unique rules, or whether its rows belong to users",
+                    table.sql
+                )),
+            }
+        }
     }
-    for index in 0..tables.len() {
-        let (no_delete, fixed) = keep_apart(&tables[index], tables, keys, &mut messages);
-        tables[index].no_delete = no_delete;
-        tables[index].fixed = fixed;
-    }
+    let mut seen = HashSet::new();
+    messages.retain(|message| seen.insert(message.clone()));
     Ok(messages)
 }
 
@@ -78,15 +89,19 @@ fn find<'a>(tables: &'a [Table], sql: &str) -> Option<&'a Table> {
     tables.iter().find(|table| table.sql == sql)
 }
 
-fn find_all<'a>(tables: &'a [Table], names: &'a [String]) -> impl Iterator<Item = &'a Table> {
-    names.iter().filter_map(|name| find(tables, name))
-}
-
-/// Whether a client decides what is in one of the columns.
-fn by_client(table: &Table, columns: &[String]) -> bool {
-    let sources = columns.iter().flat_map(|column| table.sources(column));
-    let sources: Vec<&str> = sources.collect();
-    code::inputs(table).any(|input| sources.contains(&&*input.name))
+/// Whether a client of the table decides what is in one of the columns. They are
+/// columns of `of`, which is the table or one that inherits from it.
+fn by_client(table: &Table, of: &str, columns: &[String], links: &Links) -> bool {
+    let computed = links
+        .computed
+        .iter()
+        .filter(|computed| computed.table == of);
+    let sources: Vec<&String> = computed
+        .filter(|computed| columns.contains(&computed.column))
+        .flat_map(|computed| &computed.sources)
+        .chain(columns)
+        .collect();
+    code::inputs(table).any(|input| sources.contains(&&input.name))
 }
 
 /// Whether the key only joins rows with the same owner.
@@ -104,9 +119,10 @@ fn reference(
     table: &Table,
     tables: &[Table],
     key: &ForeignKey,
+    links: &Links,
     can_set_some: bool,
 ) -> Result<Option<String>, Error> {
-    if !by_client(table, &key.columns) {
+    if !by_client(table, &key.table, &key.columns, links) {
         return Ok(None);
     }
     let columns = key.columns.join(", ");
@@ -115,7 +131,7 @@ fn reference(
         return Ok((!has_owner).then(|| {
             format!(
                 "warning: {} ({columns}) refers to {}, which has no `--table`; if its rows belong to users, they can refer to those of each other",
-                table.sql, key.referred
+                key.table, key.referred
             )
         }));
     };
@@ -125,7 +141,7 @@ fn reference(
     if !key.enforced {
         return Ok(Some(format!(
             "warning: {} ({columns}) can refer to a row of another user, because PostgreSQL does not enforce the foreign key {}",
-            table.sql, key.name
+            key.table, key.name
         )));
     }
     if joins_owners(key, table, referred) {
@@ -133,15 +149,15 @@ fn reference(
     }
     Err(match table.owner() {
         Some(own) => Error::OtherOwner {
-            table: table.sql.clone(),
+            table: key.table.clone(),
             columns,
             advice: match fix(key, own, referred, owner, can_set_some) {
                 Some(sql) => format!("make the owner a part of the foreign key:\n{sql}"),
-                None => "no foreign key can prevent it here, so hide the column, and write that endpoint yourself".to_owned(),
+                None => "no simple change of the foreign key prevents it, so hide the column, and write that endpoint yourself".to_owned(),
             },
         },
         None => Error::SharedReference {
-            table: table.sql.clone(),
+            table: key.table.clone(),
             columns,
             referred: referred.sql.clone(),
         },
@@ -159,7 +175,7 @@ fn fix(
     let same_type = own.kind == owner.kind || is_integer(own) && is_integer(owner);
     // The key cannot have a column twice, such as in `followed_id REFERENCES profiles (user_id)`.
     let has_owner = key.columns.contains(&own.name) || key.referred_columns.contains(&owner.name);
-    if !same_type || has_owner || key.period {
+    if !same_type || has_owner || key.period || key.inherited {
         return None;
     }
 
@@ -168,7 +184,10 @@ fn fix(
         lines.push(format!("  -- Without {action}, because {why}."));
     };
     if key.match_full && key.columns.len() > 1 {
-        leave_out("MATCH FULL", "the owner is never `null`");
+        leave_out(
+            "MATCH FULL",
+            "a row that refers to nothing still has an owner",
+        );
     }
     let sets_owner = "it would also set the owner; PostgreSQL now refuses that change";
     let on_update = match &*key.on_update {
@@ -207,6 +226,12 @@ fn fix(
         (true, _) => " DEFERRABLE",
         _ => "",
     };
+    if own.nullable {
+        lines.push(format!(
+            "  -- PostgreSQL does not check the new key in a row whose {} is `null`. `SET NOT NULL` prevents such rows.",
+            own.sql
+        ));
+    }
     let not_valid = if key.validated { "" } else { " NOT VALID" };
 
     // The foreign key needs a unique index on exactly these columns.
@@ -235,155 +260,27 @@ fn fix(
     Some(lines.join("\n"))
 }
 
-/// Warns about the rules that are the same for all users. Their errors tell a
-/// client that another user has a value.
-fn shared_rules(table: &Table) -> impl Iterator<Item = String> {
-    table.constraints.iter().filter_map(|constraint| {
-        let owner = table.owner.as_ref()?;
+/// Warns about the rules of `of` that are the same for all users. Their errors tell
+/// a client of the table that another user has a value.
+fn shared_rules(table: &Table, of: &Table, links: &Links) -> Vec<String> {
+    let Some(owner) = &table.owner else {
+        return Vec::new();
+    };
+    let is_shared = |constraint: &&Constraint| {
         let same = match &constraint.rule {
             Rule::Unique { .. } => &constraint.columns,
             Rule::Conflict(same) => same,
-            _ => return None,
+            _ => return false,
         };
-        let shared = !same.contains(owner) && by_client(table, &constraint.columns);
-        shared.then(|| {
+        !same.contains(owner) && by_client(table, &of.sql, &constraint.columns, links)
+    };
+    let rules = of.constraints.iter().filter(is_shared);
+    rules
+        .map(|rule| {
             format!(
                 "warning: the rule {} of {} is the same for all users, so its error tells that another user has a value",
-                constraint.name, table.sql
+                rule.name, of.sql
             )
         })
-    })
-}
-
-/// Finds the requests that would reach the rows of other users through foreign
-/// keys: whether that is `DELETE`, and the columns for which it is `PATCH`.
-fn keep_apart(
-    table: &Table,
-    tables: &[Table],
-    keys: &[ForeignKey],
-    messages: &mut Vec<String>,
-) -> (bool, Vec<String>) {
-    let sql = &table.sql;
-    let (changed, told) = reach(table, &Change::Delete, tables, keys);
-    if let Some(other) = &changed {
-        messages.push(format!(
-            "note: no DELETE for {sql}, because it would also delete or change rows of {other} that other users have"
-        ));
-    } else if let Some(other) = told {
-        messages.push(format!(
-            "warning: a DELETE for {sql} tells that a row of {other} refers to the row, which another user can have"
-        ));
-    }
-
-    let mut fixed = Vec::new();
-    for column in code::changes(table) {
-        let computed = table
-            .computed
-            .iter()
-            .filter(|(_, s)| s.contains(&column.name));
-        let mut columns: Vec<String> = computed.map(|(name, _)| name.clone()).collect();
-        columns.push(column.name.clone());
-        let (changed, told) = reach(table, &Change::Update(columns), tables, keys);
-        let name = &column.name;
-        if let Some(other) = changed {
-            messages.push(format!(
-                "note: PATCH for {sql} leaves {name} out, because it would also change rows of {other} that other users have"
-            ));
-            fixed.push(name.clone());
-        } else if let Some(other) = told {
-            messages.push(format!(
-                "warning: a PATCH for {sql} that changes {name} tells that a row of {other} refers to the row, which another user can have"
-            ));
-        }
-    }
-    (changed.is_some(), fixed)
-}
-
-/// What happens to rows of a table.
-#[derive(Clone, PartialEq)]
-enum Change {
-    Delete,
-    Update(Vec<String>),
-}
-
-/// Follows a change through the foreign keys, also through tables that are not
-/// published. Returns a table in which it changes rows of other users, and one
-/// in which such a row can stop it.
-fn reach(
-    table: &Table,
-    change: &Change,
-    tables: &[Table],
-    keys: &[ForeignKey],
-) -> (Option<String>, Option<String>) {
-    let (mut changed, mut told) = (None, None);
-    // The last one is whether the rows all belong to the user.
-    let mut steps: Vec<(&str, Change, bool)> = [&table.sql]
-        .into_iter()
-        .chain(&table.heirs)
-        .map(|sql| (&**sql, change.clone(), table.owner.is_some()))
-        .collect();
-    let mut next = 0;
-    while let Some((sql, change, own)) = steps.get(next).cloned() {
-        next += 1;
-        for key in keys
-            .iter()
-            .filter(|key| key.enforced && key.referred == sql)
-        {
-            let Some(effect) = effect(key, &change) else {
-                continue;
-            };
-            let child = find(tables, &key.table);
-            let owner = child.and_then(|child| child.owner.as_ref());
-            let sets_owner = matches!((&effect, owner),
-                (Some(Change::Update(columns)), Some(owner)) if columns.contains(owner));
-            let joined = child
-                .zip(find(tables, sql))
-                .is_some_and(|(child, table)| joins_owners(key, child, table));
-            let own = own && joined && !sets_owner;
-            if owner.is_some() && !own {
-                let found = if effect.is_some() {
-                    &mut changed
-                } else {
-                    &mut told
-                };
-                found.get_or_insert_with(|| key.table.clone());
-            }
-            if let Some(effect) = effect {
-                let step = (&*key.table, effect, own);
-                if !steps.contains(&step) {
-                    steps.push(step);
-                }
-            }
-        }
-    }
-    (changed, told)
-}
-
-/// What the foreign key does to the rows that refer to changed ones. `None` if
-/// the change does not matter to it, and `Some(None)` if it refuses the change.
-#[allow(
-    clippy::option_option,
-    reason = "a key that refuses a change is not one that the change does not reach"
-)]
-fn effect(key: &ForeignKey, change: &Change) -> Option<Option<Change>> {
-    let Change::Update(changed) = change else {
-        return Some(match &*key.on_delete {
-            "c" => Some(Change::Delete),
-            "n" | "d" => Some(Change::Update(key.set_columns.clone())),
-            _ => None,
-        });
-    };
-    let pairs = key.columns.iter().zip(&key.referred_columns);
-    let columns: Vec<String> = pairs
-        .filter(|(_, referred)| changed.contains(referred))
-        .map(|(column, _)| column.clone())
-        .collect();
-    if columns.is_empty() {
-        return None;
-    }
-    Some(match &*key.on_update {
-        "c" => Some(Change::Update(columns)),
-        "n" | "d" => Some(Change::Update(key.columns.clone())),
-        _ => None,
-    })
+        .collect()
 }

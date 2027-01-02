@@ -66,7 +66,7 @@ Each endpoint documents only the errors that its own columns can cause.
 
   A foreign key to a table with an owner has to contain the owner, such as `FOREIGN KEY (user_id, review_id) REFERENCES reviews (user_id, id)`. Otherwise a user could refer to a row of somebody else, and the program stops. It prints the SQL that changes the key, if a key can prevent it. It only knows the owners of the tables that you name, and warns you about a key to another table.
 
-  A request can also reach the rows of others through a foreign key. If `reviews.book_id` has `ON DELETE CASCADE`, deleting a shared book deletes the reviews of everybody. The API then has no `DELETE` for books, and the program says so. In the same way, `PATCH` leaves a column out if `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT` passes its change on.
+  A request can also reach the rows of others through a foreign key. If `reviews.book_id` has `ON DELETE CASCADE`, deleting a shared book deletes the reviews of everybody. If `reviews` has an `--owner`, the API then has no `DELETE` for books, and the program says so. In the same way, `PATCH` leaves a column out if `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT` passes its change on. If the request reaches a table that you did not name, it stays, and the program warns you: nobody has said who owns those rows.
 - **Which columns.** `--hide users.notes` leaves a column out. A column whose name looks like a secret, such as `password_hash` or `accessKey`, needs a `--hide` or a `--show`. The program only knows common English names, so check the others yourself. The document does not name a rule that a hidden column is part of: its code is `conflict` or `rule_broken`.
 
 ## Limits

@@ -283,7 +283,7 @@ fn no_request_reaches_the_rows_of_others_through_a_foreign_key() {
         "no DELETE for reach.users, because it would also delete or change rows of reach.notes",
         "PATCH for reach.users leaves email out",
         "a DELETE for reach.tags tells that a row of reach.notes",
-        "no DELETE for reach.notes, because it would also delete or change rows of reach.parts",
+        "no DELETE for reach.notes, because it would also change the owner of rows of reach.parts",
     ] {
         assert!(printed.contains(message), "{message}: {printed}");
     }
@@ -311,12 +311,14 @@ fn a_rule_that_hides_from_the_owner_is_found() {
         "DROP SCHEMA IF EXISTS sly CASCADE;
         CREATE SCHEMA sly;
         CREATE TYPE sly.owner AS ENUM ('person', 'company');
+        CREATE TYPE sly.owner_kind AS ENUM ('old', 'new');
         CREATE TABLE sly.notes (
             id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
             user_id int NOT NULL,
             title text NOT NULL,
             room int,
             kind sly.owner,
+            other_kind sly.owner_kind,
             email text,
             email_lower text GENERATED ALWAYS AS (lower(email)) STORED UNIQUE
                 CHECK (length(email_lower) < 9),
@@ -352,7 +354,7 @@ fn a_rule_that_hides_from_the_owner_is_found() {
     advice(&output);
     let rows = "--guard crate::Me --table sly.all_rows --shared sly.all_rows
         --table sly.own_rows --owner sly.own_rows.user_id";
-    assert!(error(&run(&folder, rows).unwrap()).contains("inherits from it"));
+    assert!(error(&run(&folder, rows).unwrap()).contains("have rows in common"));
 
     let output = run(&folder, &format!("{notes} {carts} {heirs}")).unwrap();
     assert!(output.status.success(), "{}", error(&output));
@@ -369,8 +371,13 @@ fn a_rule_that_hides_from_the_owner_is_found() {
     assert!(!printed.contains("_mine"), "{printed}");
     assert!(printed.contains("no POST for sly.carts"), "{printed}");
     let read = |file| fs::read_to_string(folder.join("src/api").join(file)).unwrap();
-    // The name of the trait is taken.
-    assert!(read("mod.rs").contains("enum OwnerKind {"));
+    // The trait has the name of the first type, and the second type the next one.
+    for name in ["OwnerKind", "OwnerKindKind"] {
+        assert!(
+            read("mod.rs").contains(&format!("enum {name} {{")),
+            "{name}"
+        );
+    }
     for rule in ["email_lower_taken", "notes_email_lower_check"] {
         assert_eq!(
             read("notes.rs")
@@ -511,6 +518,160 @@ fn a_foreign_key_that_cannot_have_the_owner_is_explained() {
         let printed = String::from_utf8_lossy(&output.stdout);
         assert!(printed.contains("does not enforce the foreign key follows_followed_id_fkey"));
     }
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn a_change_is_followed_to_the_end() {
+    psql(
+        "DROP SCHEMA IF EXISTS chain CASCADE;
+        CREATE SCHEMA chain;
+        CREATE TABLE chain.categories (
+            id int PRIMARY KEY,
+            code text NOT NULL UNIQUE,
+            title text
+        );
+        -- The category changes the code, and PostgreSQL computes the slug of it.
+        CREATE TABLE chain.products (
+            id int PRIMARY KEY,
+            code text NOT NULL REFERENCES chain.categories (code) ON UPDATE CASCADE,
+            slug text GENERATED ALWAYS AS ('p-' || code) STORED UNIQUE
+        );
+        CREATE TABLE chain.reviews (
+            id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            user_id int NOT NULL,
+            slug text REFERENCES chain.products (slug) ON UPDATE CASCADE
+        );
+        CREATE TABLE chain.labels (
+            id int PRIMARY KEY,
+            product_id int REFERENCES chain.products ON DELETE CASCADE
+        );
+        -- All keys have the user, so the rows at the end are theirs, too.
+        CREATE TABLE chain.orders (id int, user_id int, PRIMARY KEY (user_id, id));
+        CREATE TABLE chain.lines (
+            id int,
+            buyer int,
+            order_id int,
+            PRIMARY KEY (buyer, id),
+            FOREIGN KEY (buyer, order_id) REFERENCES chain.orders ON DELETE CASCADE
+        );
+        CREATE TABLE chain.gifts (
+            id int,
+            user_id int,
+            line_id int,
+            PRIMARY KEY (user_id, id),
+            FOREIGN KEY (user_id, line_id) REFERENCES chain.lines ON DELETE CASCADE
+        );",
+    )
+    .unwrap();
+    let args = "--guard crate::Me
+        --table chain.categories --shared chain.categories
+        --table chain.products --shared chain.products
+        --table chain.reviews --owner chain.reviews.user_id
+        --table chain.orders --owner chain.orders.user_id
+        --table chain.gifts --owner chain.gifts.user_id";
+    let (folder, output) = generate("chain", args).unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+    let printed = String::from_utf8_lossy(&output.stdout);
+    for message in [
+        "PATCH for chain.categories leaves code out",
+        "PATCH for chain.products leaves code out",
+        // Nobody knows who the labels belong to.
+        "a DELETE for chain.products also reaches the rows of chain.labels, without a `--table`",
+    ] {
+        assert!(printed.contains(message), "{message}: {printed}");
+    }
+    assert!(!printed.contains("DELETE for chain.orders"), "{printed}");
+    let read = |file| fs::read_to_string(folder.join("src/api").join(file)).unwrap();
+    for file in ["products.rs", "orders.rs"] {
+        assert!(read(file).contains("DELETE FROM"), "{file}");
+    }
+
+    // The category passes its code on to the product, and a review stops that.
+    psql(
+        "ALTER TABLE chain.reviews DROP CONSTRAINT reviews_slug_fkey,
+            ADD FOREIGN KEY (slug) REFERENCES chain.products (slug)",
+    )
+    .unwrap();
+    let (folder, output) = generate("chain", "--table chain.categories").unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+    let code = fs::read_to_string(folder.join("src/api/categories.rs")).unwrap();
+    let (_, update) = code.split_once("enum UpdateCategoryError {").unwrap();
+    assert!(update.split_once("\n}").unwrap().0.contains("in_use"));
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn the_rows_of_an_heir_are_checked_too() {
+    psql(
+        "DROP SCHEMA IF EXISTS heirs CASCADE;
+        CREATE SCHEMA heirs;
+        CREATE TABLE heirs.reviews (id int PRIMARY KEY, user_id int NOT NULL);
+        CREATE TABLE heirs.notes (
+            id int PRIMARY KEY,
+            user_id int NOT NULL,
+            review_id int,
+            title text
+        );
+        CREATE TABLE heirs.old_notes (
+            PRIMARY KEY (id),
+            FOREIGN KEY (review_id) REFERENCES heirs.reviews
+        ) INHERITS (heirs.notes);
+        CREATE TABLE heirs.lists (id int PRIMARY KEY, title text);
+        CREATE TABLE heirs.both_rows (PRIMARY KEY (id)) INHERITS (heirs.notes, heirs.lists);",
+    )
+    .unwrap();
+    let args = "--guard crate::Me --table heirs.reviews --owner heirs.reviews.user_id
+        --table heirs.notes --owner heirs.notes.user_id";
+    let (folder, output) = generate("heirs", args).unwrap();
+    psql(&advice(&output)).unwrap();
+    let output = run(&folder, args).unwrap();
+    assert!(output.status.success(), "{}", error(&output));
+    let printed = String::from_utf8_lossy(&output.stdout);
+    assert!(printed.contains("heirs.notes also has the rows of heirs.old_notes"));
+
+    let lists = format!("{args} --table heirs.lists --shared heirs.lists");
+    let message = error(&run(&folder, &lists).unwrap());
+    assert!(message.contains("have rows in common"), "{message}");
+}
+
+#[test]
+#[ignore = "needs a database, see scripts/check.sh"]
+fn the_sql_for_a_foreign_key_says_what_it_cannot_do() {
+    psql(
+        "DROP SCHEMA IF EXISTS partly CASCADE;
+        CREATE SCHEMA partly;
+        CREATE TABLE partly.projects (id int PRIMARY KEY, user_id int);
+        CREATE TABLE partly.tasks (
+            id int PRIMARY KEY,
+            user_id int,
+            project_id int REFERENCES partly.projects
+        );
+        CREATE TABLE partly.events (id int PRIMARY KEY, user_id int) PARTITION BY RANGE (id);
+        CREATE TABLE partly.events_1 PARTITION OF partly.events FOR VALUES FROM (1) TO (9);
+        CREATE TABLE partly.notes (
+            id int PRIMARY KEY,
+            user_id int NOT NULL,
+            event_id int REFERENCES partly.events
+        );",
+    )
+    .unwrap();
+    let args = "--guard crate::Me --table partly.projects --owner partly.projects.user_id
+        --table partly.tasks --owner partly.tasks.user_id";
+    let (folder, output) = generate("partly", args).unwrap();
+    let sql = advice(&output);
+    assert!(sql.contains("in a row whose user_id is `null`"), "{sql}");
+    psql(&sql).unwrap();
+    assert!(run(&folder, args).unwrap().status.success());
+
+    // Only the key of the whole table can change.
+    let args = "--guard crate::Me --table partly.events_1 --owner partly.events_1.user_id
+        --table partly.notes --owner partly.notes.user_id";
+    let message = error(&run(&folder, args).unwrap());
+    assert!(
+        message.contains("write that endpoint yourself"),
+        "{message}"
+    );
 }
 
 #[test]

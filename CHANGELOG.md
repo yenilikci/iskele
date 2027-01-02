@@ -15,6 +15,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 - The document no longer has an error for a unique index that contains the whole key and more, such as `UNIQUE (author_id, id)`, if a client cannot set the key. It could not happen.
 - A value that breaks a rule of a generated column, such as `email_lower ... GENERATED ALWAYS AS (lower(email)) STORED UNIQUE`, is a documented 409 or 422. It was a 500.
+- A `PATCH` whose change a foreign key passes on to a row that others refer to is a documented 409 `in_use`. It was a 500.
+- The code compiles if two enum types need the same name in Rust, such as `a.status` and `b.status`.
 
 ## [0.2.2] - 2027-01-02
 
