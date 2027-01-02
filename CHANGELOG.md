@@ -4,13 +4,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.2.2] - 2027-01-02
+
 ### Fixed
 
 - The pointer of an error in a `#[serde(flatten)]` struct is `/city` instead of `/address/city`, as in the body. The README says where it is not.
 - The pointer of an error deep in a type that contains itself has the names of the client. From the second level on, it had the Rust names.
 - Two operations never have the same `operationId`. `/books/{id}` and `/books/id` both had `get_books_id`; the one that you add later is now `get_books_id_2`.
 
-## iskele-cli, unreleased
+## iskele-cli 0.4.0 - 2027-01-02
 
 Run `iskele generate` again to get these fixes.
 
