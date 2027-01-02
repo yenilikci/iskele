@@ -19,7 +19,7 @@ pub(crate) struct Table {
     pub(crate) constraints: Vec<Constraint>,
     /// Whether other rows can stop a row from being deleted.
     pub(crate) delete_blocked: bool,
-    /// Columns that other tables refer to in a way that can stop a change.
+    /// The columns that `PATCH` changes and other rows can stop it from.
     pub(crate) update_blocked: Vec<String>,
     /// The columns that the user left out.
     pub(crate) hidden: Vec<String>,
@@ -181,11 +181,55 @@ pub(crate) struct ForeignKey {
     pub(crate) deferrable: bool,
     pub(crate) deferred: bool,
     pub(crate) validated: bool,
+    /// Whether PostgreSQL made it for a partition, from the one of the whole table.
+    pub(crate) inherited: bool,
 }
 
-/// All foreign keys, because deleting a row can reach a published table through
-/// others that are not.
-pub(crate) async fn foreign_keys(db: &mut PgConnection) -> Result<Vec<ForeignKey>, sqlx::Error> {
+/// A column that PostgreSQL computes, and those that it comes from.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct Computed {
+    /// The name as SQL needs it.
+    pub(crate) table: String,
+    pub(crate) column: String,
+    pub(crate) sources: Vec<String>,
+}
+
+/// How a change of one column or row reaches others, in the whole database. A
+/// change can reach a published table through others that are not.
+#[derive(Debug)]
+pub(crate) struct Links {
+    pub(crate) keys: Vec<ForeignKey>,
+    pub(crate) computed: Vec<Computed>,
+}
+
+pub(crate) async fn links(db: &mut PgConnection) -> Result<Links, sqlx::Error> {
+    Ok(Links {
+        keys: foreign_keys(db).await?,
+        computed: computed(db).await?,
+    })
+}
+
+async fn computed(db: &mut PgConnection) -> Result<Vec<Computed>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) AS table,
+            a.attname::text AS column, array_agg(DISTINCT s.attname::text) AS sources
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+        -- Since PostgreSQL 15 the expression depends on the columns, before it the column.
+        JOIN pg_depend p ON p.classid = 'pg_attrdef'::regclass AND p.objid = d.oid
+            OR p.classid = 'pg_class'::regclass AND p.objid = a.attrelid AND p.objsubid = a.attnum
+        JOIN pg_attribute s ON s.attrelid = p.refobjid AND s.attnum = p.refobjsubid
+        WHERE a.attgenerated <> '' AND p.refclassid = 'pg_class'::regclass
+            AND p.refobjid = a.attrelid AND p.refobjsubid > 0 AND p.refobjsubid <> a.attnum
+        GROUP BY 1, 2
+        ORDER BY 1, 2",
+    )
+    .fetch_all(db)
+    .await
+}
+
+async fn foreign_keys(db: &mut PgConnection) -> Result<Vec<ForeignKey>, sqlx::Error> {
     sqlx::query_as(
         "SELECT quote_ident(c.conname) AS name,
             quote_ident(tn.nspname) || '.' || quote_ident(t.relname) AS table,
@@ -203,7 +247,7 @@ pub(crate) async fn foreign_keys(db: &mut PgConnection) -> Result<Vec<ForeignKey
             to_jsonb(c) ->> 'conperiod' IS NOT DISTINCT FROM 'true' AS period,
             c.confmatchtype = 'f' AS match_full,
             c.condeferrable AS deferrable, c.condeferred AS deferred,
-            c.convalidated AS validated
+            c.convalidated AS validated, c.conparentid <> 0 AS inherited
         FROM pg_constraint c
         JOIN pg_class t ON t.oid = c.conrelid JOIN pg_namespace tn ON tn.oid = t.relnamespace
         JOIN pg_class r ON r.oid = c.confrelid JOIN pg_namespace rn ON rn.oid = r.relnamespace
@@ -260,6 +304,7 @@ pub(crate) async fn table(
     db: &mut PgConnection,
     name: &str,
     hide: &[String],
+    links: &Links,
 ) -> Result<Table, Error> {
     // Without a search path, PostgreSQL writes every name with its schema.
     sqlx::query("SET search_path TO ''")
@@ -282,13 +327,12 @@ pub(crate) async fn table(
         return Err(Error::NoTable(format!("{schema}.{name}")));
     };
 
-    let raw_columns = raw_columns(db, oid).await?;
-    let computed = raw_columns
-        .iter()
-        .filter(|column| !column.sources.is_empty())
-        .map(|column| (column.name.clone(), column.sources.clone()))
+    let computed = links.computed.iter().filter(|column| column.table == sql);
+    let computed = computed
+        .map(|column| (column.column.clone(), column.sources.clone()))
         .collect();
-    let (hidden, shown): (Vec<_>, Vec<_>) = raw_columns
+    let (hidden, shown): (Vec<_>, Vec<_>) = raw_columns(db, oid)
+        .await?
         .into_iter()
         .partition(|column| hide.contains(&format!("{full_name}.{}", column.name)));
     let hidden_required = hidden
@@ -322,7 +366,6 @@ pub(crate) async fn table(
         }
     }
 
-    let (delete_blocked, update_blocked) = blocked(db, oid).await?;
     Ok(Table {
         name: name.to_owned(),
         sql,
@@ -330,8 +373,8 @@ pub(crate) async fn table(
         key,
         columns,
         constraints,
-        delete_blocked,
-        update_blocked,
+        delete_blocked: false,
+        update_blocked: Vec::new(),
         hidden,
         hidden_required,
         owner: None,
@@ -340,38 +383,6 @@ pub(crate) async fn table(
         no_delete: false,
         fixed: Vec::new(),
     })
-}
-
-/// Whether other rows can stop a delete, and the columns that they refer to in
-/// a way that can stop a change.
-async fn blocked(db: &mut PgConnection, oid: i64) -> Result<(bool, Vec<String>), sqlx::Error> {
-    sqlx::query_as(
-        "WITH RECURSIVE enforced AS (
-            -- Before PostgreSQL 18 there is no such column, and every constraint is enforced.
-            SELECT * FROM pg_constraint c
-            WHERE to_jsonb(c) ->> 'conenforced' IS DISTINCT FROM 'false'
-        ), deleted(oid) AS (
-            SELECT $1::int8::oid
-            UNION
-            SELECT c.conrelid FROM enforced c JOIN deleted d ON c.confrelid = d.oid
-            WHERE c.contype = 'f' AND c.confdeltype = 'c'
-        )
-        SELECT
-            EXISTS (
-                SELECT 1 FROM enforced c JOIN deleted d ON c.confrelid = d.oid
-                WHERE c.contype = 'f' AND c.confdeltype IN ('a', 'r')
-            ),
-            ARRAY(
-                SELECT DISTINCT a.attname::text
-                FROM enforced c
-                JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = ANY (c.confkey)
-                WHERE c.contype = 'f' AND c.confrelid = $1::int8::oid
-                    AND c.confupdtype IN ('a', 'r')
-            )",
-    )
-    .bind(oid)
-    .fetch_one(db)
-    .await
 }
 
 /// The tables that inherit from this one, also through others.
@@ -405,8 +416,6 @@ struct RawColumn {
     not_null: bool,
     /// Set if the column is an identity or a generated column.
     generated: bool,
-    /// The columns that it is computed from.
-    sources: Vec<String>,
     default_sql: Option<String>,
     max_length: Option<i32>,
     comment: Option<String>,
@@ -422,18 +431,6 @@ async fn raw_columns(db: &mut PgConnection, oid: i64) -> Result<Vec<RawColumn>, 
             ) AS labels,
             a.attnotnull AS not_null,
             a.attidentity <> '' OR a.attgenerated <> '' AS generated,
-            ARRAY(
-                SELECT DISTINCT s.attname::text
-                FROM pg_depend p
-                JOIN pg_attribute s ON s.attrelid = p.refobjid AND s.attnum = p.refobjsubid
-                WHERE a.attgenerated <> '' AND p.refclassid = 'pg_class'::regclass
-                    AND p.refobjid = a.attrelid AND p.refobjsubid > 0
-                    AND p.refobjsubid <> a.attnum
-                    -- Since PostgreSQL 15 the expression depends on them, before it the column.
-                    AND (p.classid = 'pg_attrdef'::regclass AND p.objid = d.oid
-                        OR p.classid = 'pg_class'::regclass AND p.objid = a.attrelid
-                            AND p.objsubid = a.attnum)
-            ) AS sources,
             pg_get_expr(d.adbin, d.adrelid) AS default_sql,
             CASE WHEN t.typname IN ('varchar', 'bpchar') AND a.atttypmod > 4
                 THEN a.atttypmod - 4 END AS max_length,

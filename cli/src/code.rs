@@ -151,18 +151,35 @@ fn enum_type(kind: &EnumType) -> String {
     out
 }
 
-/// Renames the types that would have the same name as a row or as the trait for
-/// the owner, such as the type `genre` next to the table `genres`.
+/// Renames the types that would have the same name as something else, such as the
+/// type `genre` next to the table `genres`.
 pub(crate) fn separate_names(tables: &mut [Table]) {
-    let mut rows: HashSet<String> = tables.iter().map(row_name).collect();
+    let mut used: HashSet<String> = tables.iter().map(row_name).collect();
     if tables.iter().any(|table| table.owner.is_some()) {
-        rows.insert("Owner".to_owned()); // the trait in `mod.rs`
+        used.insert("Owner".to_owned()); // the trait in `mod.rs`
+    }
+    let mut enums: Vec<(String, String)> = Vec::new();
+    for column in tables.iter().flat_map(|table| &table.columns) {
+        if let Kind::Enum(kind) = &column.kind
+            && !enums.iter().any(|(sql, _)| *sql == kind.sql)
+        {
+            enums.push((kind.sql.clone(), kind.rust.clone()));
+        }
+    }
+    // A type only gets another name if somebody else needs its own.
+    let (_, mut renamed): (Vec<_>, Vec<_>) = enums
+        .into_iter()
+        .partition(|(_, name)| used.insert(name.clone()));
+    for (_, name) in &mut renamed {
+        while !used.insert(name.clone()) {
+            name.push_str("Kind");
+        }
     }
     for column in tables.iter_mut().flat_map(|table| &mut table.columns) {
         if let Kind::Enum(kind) = &mut column.kind
-            && rows.contains(&kind.rust)
+            && let Some((_, name)) = renamed.iter().find(|(sql, _)| *sql == kind.sql)
         {
-            kind.rust.push_str("Kind");
+            kind.rust.clone_from(name);
         }
     }
 }
@@ -859,10 +876,9 @@ fn errors(out: &mut String, table: &Table, names: &Names, can_create: bool, can_
         let columns: Vec<&Column> = changes(table).collect();
         failures = vec![Failure::not_found(names, table)];
         failures.extend(write_failures(table, names, &columns));
-        if table
-            .update_blocked
+        if columns
             .iter()
-            .any(|name| is_written(table, &columns, name))
+            .any(|c| table.update_blocked.contains(&c.name))
         {
             failures.push(Failure::in_use(names, "Other rows refer to the old value."));
         }
